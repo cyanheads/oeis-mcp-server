@@ -18,6 +18,7 @@ await createApp({
   tools: allToolDefinitions,
   resources: allResourceDefinitions,
   skills: 'skills',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   setup(core) {
     initOeisService(core.config);
   },
