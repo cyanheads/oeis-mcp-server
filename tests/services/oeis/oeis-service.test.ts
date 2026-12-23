@@ -590,6 +590,45 @@ describe('OeisService.getRecord', () => {
       expect(error.code).toBe(JsonRpcErrorCode.Timeout);
       expect(error.data).toMatchObject({ reason: 'retry_deadline_exceeded', deadlineMs: 1_000 });
     });
+
+    it.each([0, 1])(
+      'sends nothing when deadlineMs is %i on an uncached call, while still serving cached records and 404s',
+      async (deadlineMs) => {
+        const h = harness([json(), res('gone', { status: 404 })]);
+        // Uncached call at deadline <= 1 must reject without touching pacer or fetch.
+        const err = await caught(h.service.getRecord('A000045', h.ctx, { deadlineMs }));
+        expect(err.code).toBe(JsonRpcErrorCode.Timeout);
+        expect(err.data).toMatchObject({ reason: 'retry_deadline_exceeded', deadlineMs });
+        expect(h.pacer.run).not.toHaveBeenCalled();
+        expect(h.fetchCalls).toHaveLength(0);
+
+        // Cached fresh record and cached 404 still return before checking the deadline.
+        const cachedRecord = await h.service.getRecord('A000045', h.ctx);
+        expect(cachedRecord?.aNumber).toBe('A000045');
+        await expect(h.service.getRecord('A000045', h.ctx, { deadlineMs })).resolves.toBe(
+          cachedRecord,
+        );
+        await expect(h.service.getRecord('A999999', h.ctx)).resolves.toBeUndefined();
+        await expect(
+          h.service.getRecord('A999999', h.ctx, { deadlineMs }),
+        ).resolves.toBeUndefined();
+        expect(h.fetchCalls).toHaveLength(2);
+      },
+    );
+
+    it('prefers caller abort over an exhausted deadline so cancellation stays RequestCancelled', async () => {
+      const controller = new AbortController();
+      const reason = new Error('caller cancelled');
+      controller.abort(reason);
+      const h = harness([json()], createMockContext({ signal: controller.signal }));
+      const rejected = await h.service.getRecord('A000045', h.ctx, { deadlineMs: 0 }).then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      expect(rejected).toBe(reason);
+      expect(h.pacer.run).not.toHaveBeenCalled();
+      expect(h.fetchCalls).toHaveLength(0);
+    });
   });
 
   describe('caller abort', () => {

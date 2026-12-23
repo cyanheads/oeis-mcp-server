@@ -927,7 +927,8 @@ export class OeisService {
 
   /**
    * The retry boundary: each attempt re-queues at the pacer, and queue time, backoff, and every
-   * attempt share one deadline. A queue wait the deadline cannot absorb sheds at enqueue.
+   * attempt share one deadline. A queue wait the deadline cannot absorb sheds at enqueue. Checks
+   * caller cancellation first and refuses to dispatch when the remaining deadline is ≤ 1 ms.
    */
   private call<T>(
     operation: string,
@@ -938,6 +939,17 @@ export class OeisService {
     ctx: Context,
     deadlineMs = DEFAULT_DEADLINE_MS,
   ): Promise<T> {
+    if (ctx.signal.aborted) return Promise.reject(ctx.signal.reason);
+    if (deadlineMs <= 1) {
+      return Promise.reject(
+        timeout(`OeisService.${operation} exceeded its ${deadlineMs}ms retry deadline.`, {
+          reason: 'retry_deadline_exceeded',
+          deadlineMs,
+          elapsedMs: 0,
+          retryAttempts: 0,
+        }),
+      );
+    }
     return withRetry(
       ({ signal, remainingMs }) => {
         const perAttemptMs = Math.min(PER_ATTEMPT_MS, remainingMs);
