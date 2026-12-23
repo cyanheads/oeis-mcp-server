@@ -7,6 +7,7 @@
  */
 
 import type { z } from '@cyanheads/mcp-ts-core';
+import type { BFileRange } from '@/services/oeis/types.js';
 import type { SequenceSummarySchema } from './oeis-schemas.js';
 
 /** A character after `<` that opens a tag, a closing tag, a comment or declaration, or an autolink. */
@@ -114,10 +115,23 @@ export function offsetLine(offset: string | undefined, firstIndex: number | unde
 }
 
 /**
+ * The b-file line of an entry or summary row, with the contributor-labeled range when present, or
+ * `undefined` when no b-file URL is carried. Keeps the URL bare for GFM autolinking.
+ */
+export function bFileLine(
+  bFileUrl: string | undefined,
+  bFileRange: BFileRange | undefined,
+): string | undefined {
+  if (!bFileUrl) return;
+  return `**b-file:** ${inline(bFileUrl)}${bFileRange ? ` (n = ${bFileRange.first}..${bFileRange.last})` : ''}`;
+}
+
+/**
  * Renders the detail lines of one summary row: terms, offset, keywords, then the author, legacy IDs,
- * and last edit when the row carries them, then the URL.
+ * and last edit when the row carries them, then the URL and b-file line when linked.
  */
 export function summaryLines(row: z.infer<typeof SequenceSummarySchema>): string[] {
+  const bFile = bFileLine(row.bFileUrl, row.bFileRange);
   return [
     `**Terms:** ${row.terms.length ? inline(row.terms.join(', ')) : 'none listed'}`,
     offsetLine(row.offset, row.firstIndex),
@@ -126,5 +140,6 @@ export function summaryLines(row: z.infer<typeof SequenceSummarySchema>): string
     ...(row.legacyIds ? [`**Legacy IDs:** ${inline(row.legacyIds.join(', '))}`] : []),
     ...(row.modified ? [`**Modified:** ${inline(row.modified)}`] : []),
     `**URL:** ${row.url}`,
+    ...(bFile ? [bFile] : []),
   ];
 }

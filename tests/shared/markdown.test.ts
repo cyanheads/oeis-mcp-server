@@ -8,7 +8,7 @@
 
 import type { z } from '@cyanheads/mcp-ts-core';
 import { describe, expect, it } from 'vitest';
-import { codeSpan, fence, inline, summaryLines } from '@/mcp-server/shared/markdown.js';
+import { bFileLine, codeSpan, fence, inline, summaryLines } from '@/mcp-server/shared/markdown.js';
 import type { SequenceSummarySchema } from '@/mcp-server/shared/oeis-schemas.js';
 import { cpuMs } from '../fixtures/cpu-time.js';
 import { codeTexts, elements, headings, render } from '../fixtures/rendered-markdown.js';
@@ -397,5 +397,33 @@ describe('summaryLines', () => {
       '<a>Eve</a> [site](https://attacker.example) ![x](y) # Mallory',
     ]);
     for (const tag of ['a', 'img', 'h1']) expect(elements(html, tag), tag).toEqual([]);
+  });
+
+  it('renders b-file URL with and without bFileRange after URL and preserves GFM autolinking', () => {
+    expect(bFileLine(undefined, undefined)).toBeUndefined();
+    expect(bFileLine(undefined, { first: 0, last: 100 })).toBeUndefined();
+    expect(bFileLine('https://oeis.org/A005132/b005132.txt', undefined)).toBe(
+      '**b-file:** https://oeis.org/A005132/b005132.txt',
+    );
+    expect(bFileLine('https://oeis.org/A000521/b000521.txt', { first: -1, last: 10000 })).toBe(
+      '**b-file:** https://oeis.org/A000521/b000521.txt (n = -1..10000)',
+    );
+
+    const urlOnly = summaryLines({ ...row, bFileUrl: 'https://oeis.org/A000108/b000108.txt' });
+    expect(urlOnly.at(-2)).toBe('**URL:** https://oeis.org/A000108');
+    expect(urlOnly.at(-1)).toBe('**b-file:** https://oeis.org/A000108/b000108.txt');
+
+    const withRange = summaryLines({
+      ...row,
+      bFileUrl: 'https://oeis.org/A000108/b000108.txt',
+      bFileRange: { first: 0, last: 1000 },
+    });
+    expect(withRange.at(-1)).toBe('**b-file:** https://oeis.org/A000108/b000108.txt (n = 0..1000)');
+
+    const { html } = render(withRange.join('\n'));
+    expect(elements(html, 'a')).toEqual([
+      '<a href="https://oeis.org/A000108">',
+      '<a href="https://oeis.org/A000108/b000108.txt">',
+    ]);
   });
 });

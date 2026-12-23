@@ -17,6 +17,7 @@ import { oeisGetCrossRefs } from '@/mcp-server/tools/definitions/oeis-get-cross-
 import { OeisService } from '@/services/oeis/oeis-service.js';
 import { cpuMsAsync } from '../fixtures/cpu-time.js';
 import {
+  capturedBFileSearchRecords,
   capturedSearchRecords,
   fibonacciRecordJson,
   fibonacciSearchRecord,
@@ -25,6 +26,7 @@ import {
   type RawRecord,
   recordBody,
   recordWith,
+  reservedRecordJson,
   reservedSearchRecordText,
   type SearchFixtureRecord,
   searchPageText,
@@ -33,7 +35,7 @@ import {
   tooManySearchPage,
 } from '../fixtures/oeis-upstream.js';
 import { codeTexts, elements, headings, render } from '../fixtures/rendered-markdown.js';
-import { res, scriptedFetch } from '../fixtures/scripted-fetch.js';
+import { hang, res, scriptedFetch } from '../fixtures/scripted-fetch.js';
 import { blocksText, queryOf, serviceOver, withBackoff } from '../fixtures/tool-service.js';
 
 const holder = vi.hoisted(() => ({ service: undefined as unknown }));
@@ -46,6 +48,8 @@ type Result = Awaited<ReturnType<typeof runToolContract>>;
 type Related = {
   aNumber: string;
   author?: string;
+  bFileRange?: { first: number; last: number };
+  bFileUrl?: string;
   firstIndex?: number;
   keywords?: string[];
   legacyIds?: string[];
@@ -159,13 +163,32 @@ describe('oeis_get_cross_refs', () => {
     });
 
     it.each([
+      ['20', 20],
+      [' 10 ', 10],
+    ])('accepts start string %j as %i', (start, expected) => {
+      expect(oeisGetCrossRefs.input.parse({ aNumber: 'A45', start }).start).toBe(expected);
+    });
+
+    it.each([
       ['not a multiple of ten', 5],
+      ['a string not a multiple of ten', '15'],
       ['past the window', 110],
       ['negative', -10],
-      ['a numeric string', '20'],
+      ['non-canonical numeric string', '020'],
       ['null', null],
     ])('rejects start that is %s', (_label, start) => {
       expect(oeisGetCrossRefs.input.safeParse({ aNumber: 'A45', start }).success).toBe(false);
+    });
+
+    it('accepts start as a string and null optional fields through the contract', async () => {
+      const { calls, result } = await crossRefs(
+        { aNumber: '45', direction: null, start: '0' },
+        record(),
+        page(batchPage('A000032', 'A001045', 'A011973')),
+      );
+      expect(result.isError).toBeUndefined();
+      expect(structured(result)).toMatchObject({ direction: 'outgoing', start: 0 });
+      expect(calls).toHaveLength(2);
     });
 
     it('answers a rejected input with invalid_arguments and no request', async () => {
@@ -1130,27 +1153,207 @@ describe('oeis_get_cross_refs', () => {
       );
     });
 
-    it('reports no mention at any start, since OEIS answers "No results." only when nothing matches', async () => {
-      const none = await crossRefs(incoming(), page(noResultsSearchPage));
+    it('reports no mention at any start for an existing entry, after verifying the record (2 requests)', async () => {
+      const none = await crossRefs(incoming(), page(noResultsSearchPage), record());
+      expect(none.calls).toHaveLength(2);
       expect(related(none.result)).toEqual([]);
       expect(structured(none.result)).toMatchObject({ truncated: false, shown: 0, totalCount: 0 });
       expect(structured(none.result).notice).toBe('No other OEIS entry mentions this A-number.');
-      const later = await crossRefs(incoming({ start: 20 }), page(noResultsSearchPage));
+      const later = await crossRefs(incoming({ start: 20 }), page(noResultsSearchPage), record());
+      expect(later.calls).toHaveLength(2);
       expect(structured(later.result)).toMatchObject({ start: 20, shown: 0 });
       expect(structured(later.result).notice).toBe('No other OEIS entry mentions this A-number.');
     });
 
-    it('does not need the A-number to exist: a quiet entry is an empty page, not sequence_not_found', async () => {
+    it('fails with sequence_not_found on an uncached nonexistent A-number after checking the record (2 requests)', async () => {
       const { calls, result } = await crossRefs(
         { aNumber: 'A999999', direction: 'incoming' },
-        page(noResultsSearchPage),
+        page(searchPageText({ query: 'a999999 -id:a999999', status: 'No results.' })),
+        missing(),
       );
-      expect(result.isError).toBeUndefined();
-      expect(calls).toHaveLength(1);
+      expect(result.isError).toBe(true);
+      expect(errorOf(result)).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'sequence_not_found', aNumber: 'A999999' },
+      });
+      expect(textOf(result)).toContain('reason sequence_not_found');
+      expect(calls).toHaveLength(2);
+      expect(new URL(calls[0]?.url ?? '').pathname).toBe('/search');
+      expect(new URL(calls[1]?.url ?? '').pathname).toBe('/A999999');
     });
 
-    it('reports a too-many page with the narrowing example for this A-number', async () => {
-      const { result } = await crossRefs(incoming(), page(tooManySearchPage));
+    it('uses a cached 404 or cached fresh record on incoming No results. with 0 extra record requests', async () => {
+      // Cached 404: 1 record fetch to prime, then 1 search fetch, 0 extra record fetches.
+      const miss = serviceOver(
+        missing(),
+        page(searchPageText({ query: 'a999999 -id:a999999', status: 'No results.' })),
+      );
+      holder.service = miss.service;
+      await miss.service.getRecord('A999999', createMockContext());
+      expect(miss.calls).toHaveLength(1);
+      const notFoundRes = await runToolContract(oeisGetCrossRefs, {
+        aNumber: 'A999999',
+        direction: 'incoming',
+      });
+      expect(notFoundRes.isError).toBe(true);
+      expect(errorOf(notFoundRes)).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'sequence_not_found', aNumber: 'A999999' },
+      });
+      expect(miss.calls).toHaveLength(2);
+
+      // Cached fresh record: 1 record fetch to prime, then 1 search fetch, 0 extra record fetches.
+      const hit = serviceOver(record(), page(noResultsSearchPage));
+      holder.service = hit.service;
+      await hit.service.getRecord('A000045', createMockContext());
+      expect(hit.calls).toHaveLength(1);
+      const emptyRes = await runToolContract(oeisGetCrossRefs, incoming() as never);
+      expect(emptyRes.isError).toBeUndefined();
+      expect(structured(emptyRes).notice).toBe('No other OEIS entry mentions this A-number.');
+      expect(hit.calls).toHaveLength(2);
+    });
+
+    it('treats an uncached reserved or recycled entry with incoming No results. as an empty page, not sequence_not_found', async () => {
+      for (const keyword of ['allocated', 'recycled']) {
+        const { calls, result } = await crossRefs(
+          { aNumber: 'A397217', direction: 'incoming' },
+          page(searchPageText({ query: 'a397217 -id:a397217', status: 'No results.' })),
+          record(recordWith({ keyword }, reservedRecordJson)),
+        );
+        expect(result.isError).toBeUndefined();
+        expect(related(result)).toEqual([]);
+        expect(structured(result).notice).toBe('No other OEIS entry mentions this A-number.');
+        expect(calls).toHaveLength(2);
+      }
+    });
+
+    it('shares the 50 s call deadline with the incoming No results. record check and sends nothing if exhausted', async () => {
+      vi.useFakeTimers();
+      try {
+        const { calls, service } = serviceOver(async () => {
+          vi.advanceTimersByTime(50_000);
+          return new Response(noResultsSearchPage, { status: 200 });
+        }, record());
+        holder.service = service;
+        const result = await runToolContract(oeisGetCrossRefs, incoming() as never);
+        expect(result.isError).toBe(true);
+        expect(errorOf(result)).toMatchObject({
+          code: JsonRpcErrorCode.Timeout,
+          data: { reason: 'retry_deadline_exceeded', deadlineMs: 0 },
+        });
+        expect(calls).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('propagates a mid-flight stalled Timeout on the incoming No results. record check', async () => {
+      let elapsed = 0;
+      const realNow = Date.now;
+      vi.spyOn(Date, 'now').mockImplementation(() => realNow() + elapsed);
+      try {
+        const { calls, service } = serviceOver(
+          async () => {
+            elapsed = 49_950;
+            return new Response(noResultsSearchPage, { status: 200 });
+          },
+          ({ init }) => hang(init.signal),
+        );
+        holder.service = service;
+        const result = await runToolContract(oeisGetCrossRefs, incoming() as never);
+        expect(result.isError).toBe(true);
+        expect(errorOf(result)).toMatchObject({
+          code: JsonRpcErrorCode.Timeout,
+          data: { reason: 'retry_deadline_exceeded' },
+        });
+        expect(calls).toHaveLength(2);
+      } finally {
+        vi.restoreAllMocks();
+      }
+    });
+
+    it('propagates non-404 getRecord failures on incoming No results. and hits the cached search page on retry', async () => {
+      // upstream_rate_limited (429)
+      {
+        const { calls, service } = serviceOver(
+          page(noResultsSearchPage),
+          res('slow', { status: 429, headers: { 'retry-after': '120' } }),
+          record(),
+        );
+        holder.service = service;
+        const failed = await runToolContract(oeisGetCrossRefs, incoming() as never);
+        expect(failed.isError).toBe(true);
+        expect(errorOf(failed)).toMatchObject({
+          code: JsonRpcErrorCode.RateLimited,
+          data: { reason: 'upstream_rate_limited', retryAfter: '120' },
+        });
+        expect(calls).toHaveLength(2);
+        // Retry hits the 1 h cached search page and makes only the getRecord call.
+        const retried = await runToolContract(oeisGetCrossRefs, incoming() as never);
+        expect(retried.isError).toBeUndefined();
+        expect(structured(retried).notice).toBe('No other OEIS entry mentions this A-number.');
+        expect(calls).toHaveLength(3);
+        expect(new URL(calls[2]?.url ?? '').pathname).toBe('/A000045');
+      }
+
+      // 5xx ServiceUnavailable
+      vi.useFakeTimers();
+      try {
+        const { calls, service } = serviceOver(
+          page(noResultsSearchPage),
+          res('oops', { status: 502 }),
+        );
+        holder.service = service;
+        const failed = await withBackoff(runToolContract(oeisGetCrossRefs, incoming() as never));
+        expect(failed.isError).toBe(true);
+        expect(errorOf(failed)).toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { retryAttempts: 3 },
+        });
+        expect(calls).toHaveLength(4);
+      } finally {
+        vi.useRealTimers();
+      }
+
+      // caller abort → RequestCancelled
+      {
+        const controller = new AbortController();
+        const { service } = serviceOver(page(noResultsSearchPage), async () => {
+          controller.abort();
+          throw new TypeError('fetch failed');
+        });
+        holder.service = service;
+        const aborted = await runToolContract(oeisGetCrossRefs, incoming() as never, {
+          context: { signal: controller.signal },
+        });
+        expect(aborted.isError).toBe(true);
+        expect(errorOf(aborted).code).toBe(JsonRpcErrorCode.RequestCancelled);
+      }
+
+      // pacer_shed on the follow-up getRecord
+      const pacer = createPacer({
+        name: 'oeis-xref-incoming-shed-test',
+        minStartGapMs: 10_000,
+        maxConcurrent: 1,
+      });
+      try {
+        const { calls, fetch } = scriptedFetch(page(noResultsSearchPage), record());
+        holder.service = new OeisService({ fetch, pacer, queueMaxWaitMs: 1_000 });
+        const shed = await runToolContract(oeisGetCrossRefs, incoming() as never);
+        expect(shed.isError).toBe(true);
+        expect(errorOf(shed)).toMatchObject({
+          code: JsonRpcErrorCode.RateLimited,
+          data: { reason: 'pacer_shed' },
+        });
+        expect(calls).toHaveLength(1);
+      } finally {
+        pacer.dispose();
+      }
+    });
+
+    it('reports a too-many page with the narrowing example for this A-number and makes only 1 request', async () => {
+      const { calls, result } = await crossRefs(incoming(), page(tooManySearchPage));
+      expect(calls).toHaveLength(1);
       expect(related(result)).toEqual([]);
       expect(structured(result)).toMatchObject({ truncated: false, shown: 0, cap: 10 });
       expect(structured(result)).not.toHaveProperty('totalCount');
@@ -1253,6 +1456,7 @@ describe('oeis_get_cross_refs', () => {
       const none = await crossRefs(
         { aNumber: 'A45', direction: 'incoming' },
         page(noResultsSearchPage),
+        record(),
       );
       expect(structured(none.result)).toMatchObject({ truncated: false, shown: 0, cap: 10 });
     });
@@ -1352,7 +1556,8 @@ describe('oeis_get_cross_refs', () => {
     });
 
     it('sheds a queued incoming search through the same contract', async () => {
-      const calls = await withShedService([page(noResultsSearchPage)], async () => {
+      const hitPage = syntheticSearchPage({ count: 1, total: 1, query: 'a000045 -id:a000045' });
+      const calls = await withShedService([page(hitPage)], async () => {
         const first = await runToolContract(oeisGetCrossRefs, {
           aNumber: 'A45',
           direction: 'incoming',
@@ -1393,6 +1598,7 @@ describe('oeis_get_cross_refs', () => {
         expect.objectContaining({
           reason: 'sequence_not_found',
           code: JsonRpcErrorCode.NotFound,
+          when: 'No OEIS entry exists for the requested A-number.',
         }),
         expect.objectContaining({
           reason: 'pacer_shed',
@@ -1621,6 +1827,58 @@ describe('oeis_get_cross_refs', () => {
         'h2 1. A000002: x',
       ]);
       expect(html).not.toContain('attacker.example"');
+    });
+
+    it('carries bFileUrl and bFileRange on resolved outgoing/incoming rows with GFM autolinking, and omits both on unresolved/degraded rows', async () => {
+      const batch = searchPageText({
+        query: 'id:a000105|id:a005132|id:a181630',
+        status: 'Showing 1-3 of 3',
+        records: [
+          capturedBFileSearchRecords.A000105,
+          capturedBFileSearchRecords.A005132,
+          capturedBFileSearchRecords.A181630,
+        ],
+      });
+      const out = await crossRefs(
+        { aNumber: 'A45' },
+        record(withXref(['Cf. A000105, A005132, A181630, A000999.'])),
+        page(batch),
+      );
+      const [poly, recaman, dead, unresolved] = related(out.result);
+      expect(poly).toMatchObject({
+        aNumber: 'A000105',
+        resolved: true,
+        bFileUrl: 'https://oeis.org/A000105/b000105.txt',
+        bFileRange: { first: 0, last: 59 },
+      });
+      expect(recaman).toMatchObject({
+        aNumber: 'A005132',
+        resolved: true,
+        bFileUrl: 'https://oeis.org/A005132/b005132.txt',
+      });
+      expect(recaman).not.toHaveProperty('bFileRange');
+      expect(dead).not.toHaveProperty('bFileUrl');
+      expect(dead).not.toHaveProperty('bFileRange');
+      expect(unresolved).toMatchObject({ aNumber: 'A000999', resolved: false });
+      expect(unresolved).not.toHaveProperty('bFileUrl');
+      expect(unresolved).not.toHaveProperty('bFileRange');
+
+      const outText = textOf(out.result);
+      expect(outText).toContain('**b-file:** https://oeis.org/A000105/b000105.txt (n = 0..59)');
+      expect(outText).toContain('**b-file:** https://oeis.org/A005132/b005132.txt\n');
+      const { html } = render(outText);
+      expect(elements(html, 'a')).toContain('<a href="https://oeis.org/A000105/b000105.txt">');
+      expect(elements(html, 'a')).toContain('<a href="https://oeis.org/A005132/b005132.txt">');
+
+      const inc = await crossRefs({ aNumber: 'A45', direction: 'incoming' }, page(batch));
+      expect(related(inc.result)[0]).toMatchObject({
+        aNumber: 'A000105',
+        bFileUrl: 'https://oeis.org/A000105/b000105.txt',
+        bFileRange: { first: 0, last: 59 },
+      });
+      expect(textOf(inc.result)).toContain(
+        '**b-file:** https://oeis.org/A000105/b000105.txt (n = 0..59)',
+      );
     });
 
     it('renders resolved and unresolved rows without author, modified, or legacyIds line for line', () => {

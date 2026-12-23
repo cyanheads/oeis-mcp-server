@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { oeisIdentifySequence } from '@/mcp-server/tools/definitions/oeis-identify-sequence.tool.js';
 import { OeisService } from '@/services/oeis/oeis-service.js';
 import {
+  capturedBFileSearchRecords,
   capturedSearchRecords,
   clampedSearchPage,
   fibonacciSearchRecord,
@@ -41,6 +42,8 @@ type Result = Awaited<ReturnType<typeof runToolContract>>;
 type Row = {
   aNumber: string;
   author?: string;
+  bFileRange?: { first: number; last: number };
+  bFileUrl?: string;
   legacyIds?: string[];
   matchStartIndex?: number;
   modified?: string;
@@ -307,11 +310,20 @@ describe('oeis_identify_sequence', () => {
     });
 
     it.each([
+      ['0', 0],
+      ['20', 20],
+      [' 10 ', 10],
+    ])('accepts start string %j as %i', (start, expected) => {
+      expect(oeisIdentifySequence.input.parse({ terms: '1,2,3', start }).start).toBe(expected);
+    });
+
+    it.each([
       ['not a multiple of ten', 5],
+      ['a string not a multiple of ten', '15'],
       ['past the anonymous window', 110],
       ['negative', -10],
       ['fractional', 10.5],
-      ['a numeric string', '20'],
+      ['non-canonical numeric string', '020'],
       ['null', null],
       ['a word', 'next'],
     ])('rejects start that is %s', (_label, start) => {
@@ -319,13 +331,44 @@ describe('oeis_identify_sequence', () => {
     });
 
     it.each([
-      ['a numeric string', 'true'],
+      ['true', true],
+      ['false', false],
+      [' true ', true],
+    ])('accepts matchSigns string %j as %s', (matchSigns, expected) => {
+      expect(oeisIdentifySequence.input.parse({ terms: '1,2,3', matchSigns }).matchSigns).toBe(
+        expected,
+      );
+    });
+
+    it.each([
+      ['uppercase boolean string', 'TRUE'],
+      ['mixed-case boolean string', 'False'],
+      ['numeric string 1', '1'],
+      ['numeric string 0', '0'],
+      ['yes string', 'yes'],
       ['a number', 1],
       ['null', null],
     ])('rejects matchSigns given as %s', (_label, matchSigns) => {
       expect(oeisIdentifySequence.input.safeParse({ terms: '1,2,3', matchSigns }).success).toBe(
         false,
       );
+    });
+
+    it('accepts string matchSigns and start and null optionals through the contract', async () => {
+      const { calls, result } = await identify(
+        { terms: '1, 2, 5, 14, 42', matchSigns: 'true', start: '10' },
+        page(pageOf(10, 40, 11, 'signed:1,2,5,14,42')),
+      );
+      expect(result.isError).toBeUndefined();
+      expect(queryOf(calls[0]).get('q')).toBe('signed:1,2,5,14,42');
+      expect(queryOf(calls[0]).get('start')).toBe('10');
+
+      const withNulls = await identify(
+        { terms: '1, 2, 5, 14, 42', matchSigns: null, start: null },
+        page(resultsSearchPage),
+      );
+      expect(withNulls.result.isError).toBeUndefined();
+      expect(queryOf(withNulls.calls[0]).get('q')).toBe('seq:1,2,5,14,42');
     });
   });
 
@@ -1286,6 +1329,29 @@ describe('oeis_identify_sequence', () => {
       expect(text).toContain('**Offset:** 0,3 (first term is a(0))');
       expect(text).toContain('**Keywords:** core, nonn, easy, eigen, nice, changed');
       expect(text).toContain('**Run starts at:** n = 1');
+    });
+
+    it('carries bFileUrl and bFileRange on both surfaces with GFM autolinking intact', async () => {
+      const body = searchPageText({
+        query: 'seq:1,2,5,12,35',
+        status: 'Showing 1-2 of 2',
+        records: [capturedBFileSearchRecords.A000105, capturedBFileSearchRecords.A181630],
+      });
+      const { result } = await identify({ terms: '1, 2, 5, 12, 35' }, page(body));
+      expect(result.isError).toBeUndefined();
+      const [poly, dead] = rows(result);
+      expect(poly).toMatchObject({
+        aNumber: 'A000105',
+        bFileUrl: 'https://oeis.org/A000105/b000105.txt',
+        bFileRange: { first: 0, last: 59 },
+      });
+      expect(dead).not.toHaveProperty('bFileUrl');
+      expect(dead).not.toHaveProperty('bFileRange');
+      const text = textOf(result);
+      expect(text).toContain('**b-file:** https://oeis.org/A000105/b000105.txt (n = 0..59)');
+      expect(elements(render(text).html, 'a')).toContain(
+        '<a href="https://oeis.org/A000105/b000105.txt">',
+      );
     });
 
     it('renders each row name and author verbatim and inert, as a markdown renderer shows them', async () => {

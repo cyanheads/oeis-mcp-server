@@ -8,6 +8,7 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { describe, expect, it } from 'vitest';
 import {
   ANumberSchema,
+  BFileRangeSchema,
   blankAsUnset,
   MAX_START,
   normalizeANumber,
@@ -16,6 +17,7 @@ import {
   pageStartSchema,
   SequenceSummarySchema,
 } from '@/mcp-server/shared/oeis-schemas.js';
+import { allToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 import { cpuMs } from '../fixtures/cpu-time.js';
 
 const MIB = 1024 * 1024;
@@ -57,8 +59,11 @@ describe('blankAsUnset', () => {
 
   it('still validates a non-blank value against the inner schema', () => {
     expect(sort.safeParse('bogus').success).toBe(false);
+    expect(sort.safeParse('Relevance').success).toBe(false);
     expect(limit.safeParse(0).success).toBe(false);
-    expect(limit.safeParse(' 5 ').success).toBe(false);
+    expect(limit.safeParse('0').success).toBe(false);
+    expect(limit.safeParse('51').success).toBe(false);
+    expect(limit.safeParse('abc').success).toBe(false);
   });
 
   it('works inside an object with several blank fields, as a form client sends them', () => {
@@ -68,6 +73,83 @@ describe('blankAsUnset', () => {
       start: 0,
       note: undefined,
     });
+  });
+
+  it('repairs canonical safe integer strings, exact booleans, and lone non-list array strings', () => {
+    const signedInt = blankAsUnset(z.number().int().optional());
+    const flag = blankAsUnset(z.boolean().default(false));
+    const sections = blankAsUnset(z.array(z.enum(['formulas', 'programs'])).optional());
+    const pos = blankAsUnset(
+      z.object({ section: z.enum(['formulas']), index: z.number().int().min(0) }).optional(),
+    );
+
+    expect(limit.parse('50')).toBe(50);
+    expect(limit.parse(' 5 ')).toBe(5);
+    expect(signedInt.parse('-5')).toBe(-5);
+    expect(signedInt.parse('0')).toBe(0);
+    expect(signedInt.parse('9007199254740991')).toBe(9007199254740991);
+
+    expect(flag.parse('true')).toBe(true);
+    expect(flag.parse('false')).toBe(false);
+    expect(flag.parse(' true ')).toBe(true);
+
+    expect(sections.parse('formulas')).toEqual(['formulas']);
+    expect(pos.parse('')).toBeUndefined();
+    expect(pos.safeParse('{"section":"formulas","index":0}').success).toBe(false);
+  });
+
+  it.each(['-0', '+5', '05', '50.5', '1e2', 'abc', '9007199254740992', '9007199254740993'])(
+    'rejects non-canonical or non-safe numeric string %j',
+    (value) => {
+      const signedInt = blankAsUnset(z.number().int().optional());
+      expect(signedInt.safeParse(value).success).toBe(false);
+    },
+  );
+
+  it.each(['TRUE', 'False', '1', '0', 'yes'])('rejects non-exact boolean string %j', (value) => {
+    const flag = blankAsUnset(z.boolean().default(false));
+    expect(flag.safeParse(value).success).toBe(false);
+  });
+
+  it('keeps JSON-opening strings and comma/newline strings unwrapped on array schemas, while wrapping lone invalid strings to fail the inner enum', () => {
+    const sections = blankAsUnset(z.array(z.enum(['formulas', 'programs'])).optional());
+    for (const raw of [
+      '["formulas","programs"]',
+      '{"section":"formulas"}',
+      'formulas,programs',
+      'formulas\nprograms',
+      'formulas\rprograms',
+      'formulas\u2028programs',
+      'formulas\u2029programs',
+    ]) {
+      const res = sections.safeParse(raw);
+      expect(res.success, raw).toBe(false);
+      expect(res.error?.issues[0]?.code, raw).toBe('invalid_type');
+    }
+    for (const badItem of ['bogus', ' formulas ']) {
+      const res = sections.safeParse(badItem);
+      expect(res.success, badItem).toBe(false);
+      expect(res.error?.issues[0]?.code, badItem).toBe('invalid_value');
+      expect(res.error?.issues[0]?.path, badItem).toEqual([0]);
+    }
+  });
+
+  it('unwraps nested ZodOptional / ZodDefault / ZodNullable / ZodReadonly wrappers and leaves advertised JSON Schema unchanged', () => {
+    const nested = blankAsUnset(z.number().int().readonly().nullable().optional().default(1));
+    expect(nested.parse('42')).toBe(42);
+    expect(nested.parse('')).toBe(1);
+
+    for (const def of allToolDefinitions) {
+      const advertised = z.toJSONSchema(def.input, { io: 'input', unrepresentable: 'any' });
+      expect(advertised.type, def.name).toBe('object');
+      expect(advertised.properties, def.name).toBeDefined();
+    }
+    expect(z.toJSONSchema(pageStartSchema, { io: 'input', unrepresentable: 'any' })).toEqual(
+      z.toJSONSchema(z.number().int().min(0).max(MAX_START).multipleOf(PAGE_SIZE).default(0), {
+        io: 'input',
+        unrepresentable: 'any',
+      }),
+    );
   });
 });
 
@@ -191,7 +273,32 @@ describe('pageStartSchema', () => {
     expect(pageStartSchema.parse(start)).toBe(start);
   });
 
-  it.each([5, 15, 110, 200, -10, 1.5, Number.NaN, '20', null])('rejects %j', (start) => {
+  it.each([
+    ['0', 0],
+    ['20', 20],
+    [' 100 ', 100],
+  ])('accepts canonical integer string %j as %i', (start, expected) => {
+    expect(pageStartSchema.parse(start)).toBe(expected);
+  });
+
+  it.each([
+    5,
+    15,
+    '15',
+    '-10',
+    '110',
+    '-0',
+    '+10',
+    '010',
+    '10.0',
+    '1e1',
+    110,
+    200,
+    -10,
+    1.5,
+    Number.NaN,
+    null,
+  ])('rejects %j', (start) => {
     expect(pageStartSchema.safeParse(start).success).toBe(false);
   });
 });
@@ -228,6 +335,17 @@ describe('SequenceSummarySchema', () => {
 
   it('keeps terms as strings: a numeric term is rejected', () => {
     expect(SequenceSummarySchema.safeParse({ ...row, terms: [1, 1, 2] }).success).toBe(false);
+  });
+
+  it('accepts optional bFileUrl and bFileRange and documents bFileRange as contributor-labeled', () => {
+    const withBFile = {
+      ...row,
+      bFileUrl: 'https://oeis.org/A000108/b000108.txt',
+      bFileRange: { first: 0, last: 1000 },
+    };
+    expect(SequenceSummarySchema.parse(withBFile)).toEqual(withBFile);
+    expect(BFileRangeSchema.description).toContain('oeis_get_terms');
+    expect(BFileRangeSchema.safeParse({ first: 0.5, last: 10 }).success).toBe(false);
   });
 });
 

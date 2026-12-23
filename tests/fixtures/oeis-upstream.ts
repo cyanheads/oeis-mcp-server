@@ -280,6 +280,219 @@ export const capturedSearchRecords = {
 } as const;
 
 /**
+ * Records from `/search?fmt=text` pages oeis.org served on 2026-12-23, keeping the `%H` b-file
+ * line verbatim alongside `%I %S %T %U %N %K %O %A` (and `A181630`, which carries no `%H` b-file).
+ */
+export const capturedBFileSearchRecords = {
+  A000045: [
+    '%I A000045 M0692 N0256 #2660 Dec 15 2026 02:41:09',
+    '%S A000045 0,1,1,2,3,5,8,13,21,34,55,89,144,233,377,610,987,1597,2584,4181,6765,',
+    '%T A000045 10946,17711,28657,46368,75025,121393,196418,317811,514229,832040,',
+    '%U A000045 1346269,2178309,3524578,5702887,9227465,14930352,24157817,39088169,63245986,102334155',
+    '%N A000045 Fibonacci numbers: F(n) = F(n-1) + F(n-2) with F(0) = 0 and F(1) = 1.',
+    '%H A000045 N. J. A. Sloane, <a href="/A000045/b000045.txt">The first 2000 Fibonacci numbers: Table of n, F(n) for n = 0..2000</a>',
+    '%K A000045 nonn,core,nice,easy,hear,changed',
+    '%O A000045 0,4',
+    '%A A000045 _N. J. A. Sloane_, 1964',
+  ].join('\n'),
+  A000105: [
+    '%I A000105 M1425 N0561 #303 Dec 11 2026 20:20:37',
+    '%S A000105 1,1,1,2,5,12,35,108,369,1285,4655,17073,63600,238591,901971,3426576,',
+    '%T A000105 13079255,50107909,192622052,742624232,2870671950,11123060678,',
+    '%U A000105 43191857688,168047007728,654999700403,2557227044764,9999088822075,39153010938487,153511100594603',
+    '%N A000105 Number of free polyominoes (or square animals) with n cells.',
+    '%H A000105 Toshihiro Shirakawa, <a href="/A000105/b000105.txt">Table of n, a(n) for n = 0..59</a> (terms 0..45,47 from Toshihiro Shirakawa, terms 46,48..50 from John Mason)',
+    '%K A000105 nonn,hard,nice,core,changed',
+    '%O A000105 0,4',
+    '%A A000105 _N. J. A. Sloane_',
+  ].join('\n'),
+  A005132: [
+    '%I A005132 M2511 #448 Dec 13 2026 22:14:18',
+    '%S A005132 0,1,3,6,2,7,13,20,12,21,11,22,10,23,9,24,8,25,43,62,42,63,41,18,42,',
+    '%T A005132 17,43,16,44,15,45,14,46,79,113,78,114,77,39,78,38,79,37,80,36,81,35,',
+    '%U A005132 82,34,83,33,84,32,85,31,86,30,87,29,88,28,89,27,90,26,91,157,224,156,225,155',
+    "%N A005132 Recamán's sequence (or Recaman's sequence): a(0) = 0; for n > 0, a(n) = a(n-1) - n if nonnegative and not already in the sequence, otherwise a(n) = a(n-1) + n.",
+    '%H A005132 N. J. A. Sloane, <a href="/A005132/b005132.txt">The first 100000 terms</a>',
+    '%K A005132 nonn,nice,hear,look,changed',
+    '%O A005132 0,3',
+    '%A A005132 _N. J. A. Sloane_ and _Simon Plouffe_, May 16 1991',
+  ].join('\n'),
+  A007318: [
+    '%I A007318 M0082 #1177 Dec 15 2026 02:41:10',
+    '%S A007318 1,1,1,1,2,1,1,3,3,1,1,4,6,4,1,1,5,10,10,5,1,1,6,15,20,15,6,1,1,7,21,',
+    '%T A007318 35,35,21,7,1,1,8,28,56,70,56,28,8,1,1,9,36,84,126,126,84,36,9,1,1,10,',
+    '%U A007318 45,120,210,252,210,120,45,10,1,1,11,55,165,330,462,462,330,165,55,11,1',
+    "%N A007318 Pascal's triangle read by rows: C(n,k) = binomial(n,k) = n!/(k!*(n-k)!), 0 <= k <= n.",
+    '%H A007318 N. J. A. Sloane, <a href="/A007318/b007318.txt">First 141 rows of Pascal\'s triangle, formatted as a simple linear sequence: (n, a(n)), n=0..10152.</a>',
+    '%K A007318 nonn,tabl,nice,easy,core,look,hear,changed',
+    '%O A007318 0,5',
+    '%A A007318 _N. J. A. Sloane_ and _Mira Bernstein_, Apr 28 1994',
+  ].join('\n'),
+  A000521: [
+    '%I A000521 M5477 N2372 #287 Nov 09 2026 13:22:20',
+    '%S A000521 1,744,196884,21493760,864299970,20245856256,333202640600,',
+    '%T A000521 4252023300096,44656994071935,401490886656000,3176440229784420,',
+    '%U A000521 22567393309593600,146211911499519294,874313719685775360,4872010111798142520,25497827389410525184,126142916465781843075',
+    '%N A000521 Coefficients of modular function j as power series in q = e^(2 Pi i t). Another name is the elliptic modular invariant J(tau).',
+    '%H A000521 Seiichi Manyama, <a href="/A000521/b000521.txt">Table of n, a(n) for n = -1..10000</a> (terms -1..1000 from N. J. A. Sloane)',
+    '%K A000521 easy,nonn,nice,core',
+    '%O A000521 -1,2',
+    '%A A000521 _N. J. A. Sloane_',
+  ].join('\n'),
+  A181630: [
+    '%I A181630 #10 Jun 04 2021 23:22:32',
+    '%S A181630 1,1,2,2,2,3,2,3,3,3,4,3,3,4,3,4,4,4,5',
+    '%N A181630 Duplicate of A112310.',
+    '%K A181630 dead',
+    '%O A181630 2,3',
+    '%A A181630 _Gary W. Adamson_, Nov 02 2010',
+  ].join('\n'),
+} as const;
+
+/** All 27 distinct `%H` b-file lines captured from oeis.org on 2026-12-23, with their expected ranges. */
+export const capturedBFileLinkCases: readonly [
+  aNumber: string,
+  line: string,
+  expectedRange: { first: number; last: number } | undefined,
+][] = [
+  [
+    'A000001',
+    'H. U. Besche and Ivan Panchenko, <a href="/A000001/b000001.txt">Table of n, a(n) for n = 0..2047</a> [Terms 1 through 2015 copied from Small Groups Library mentioned below. Terms 2016 - 2047 added by _Ivan Panchenko_, Aug 29 2009. 0 prepended by _Ray Chandler_, Sep 16 2015. a(1024) corrected by _Benjamin Przybocki_, Jan 06 2022]',
+    { first: 0, last: 2047 },
+  ],
+  [
+    'A000002',
+    'N. J. A. Sloane, <a href="/A000002/b000002.txt">Table of n, a(n) for n = 1..10502</a>',
+    { first: 1, last: 10502 },
+  ],
+  [
+    'A000004',
+    'N. J. A. Sloane, <a href="/A000004/b000004.txt">Table of n, a(n) for n = 0..1000</a> [Useful when <a href="/plot2.html">plotting one sequence against another</a>.]',
+    { first: 0, last: 1000 },
+  ],
+  [
+    'A000005',
+    'Daniel Forgues, <a href="/A000005/b000005.txt">Table of n, a(n) for n = 1..100000</a> (first 10000 terms from N. J. A. Sloane)',
+    { first: 1, last: 100000 },
+  ],
+  [
+    'A000010',
+    'Daniel Forgues, <a href="/A000010/b000010.txt">Table of n, phi(n) for n = 1..100000</a> (first 10000 terms from N. J. A. Sloane)',
+    { first: 1, last: 100000 },
+  ],
+  [
+    'A000012',
+    'Charles R Greathouse IV, <a href="/A000012/b000012.txt">Table of n, a(n) for n = 0..10000</a> [Useful when <a href="/plot2.html">plotting one sequence against another</a>.]',
+    { first: 0, last: 10000 },
+  ],
+  [
+    'A000027',
+    'N. J. A. Sloane, <a href="/A000027/b000027.txt">Table of n, a(n) for n = 1..500000</a> [a large file]',
+    { first: 1, last: 500000 },
+  ],
+  [
+    'A000032',
+    'Indranil Ghosh, <a href="/A000032/b000032.txt">Table of n, a(n) for n = 0..4775</a> (terms 0..500 computed by N. J. A. Sloane)',
+    { first: 0, last: 4775 },
+  ],
+  [
+    'A000040',
+    'N. J. A. Sloane, <a href="/A000040/b000040.txt">Table of n, prime(n) for n = 1..10000</a>',
+    { first: 1, last: 10000 },
+  ],
+  [
+    'A000041',
+    'David W. Wilson, <a href="/A000041/b000041.txt">Table of n, a(n) for n = 0..10000</a>',
+    { first: 0, last: 10000 },
+  ],
+  [
+    'A000045',
+    'N. J. A. Sloane, <a href="/A000045/b000045.txt">The first 2000 Fibonacci numbers: Table of n, F(n) for n = 0..2000</a>',
+    { first: 0, last: 2000 },
+  ],
+  [
+    'A000105',
+    'Toshihiro Shirakawa, <a href="/A000105/b000105.txt">Table of n, a(n) for n = 0..59</a> (terms 0..45,47 from Toshihiro Shirakawa, terms 46,48..50 from John Mason)',
+    { first: 0, last: 59 },
+  ],
+  [
+    'A000108',
+    'Robert G. Wilson v, <a href="/A000108/b000108.txt">Table of n, a(n) for n = 0..1000</a> (first 200 terms from N. J. A. Sloane, first 351 from K. D. Bajpai)',
+    { first: 0, last: 1000 },
+  ],
+  [
+    'A000110',
+    'Simon Plouffe, <a href="/A000110/b000110.txt">Table of n, a(n) for n = 0..500</a>',
+    { first: 0, last: 500 },
+  ],
+  [
+    'A000142',
+    'N. J. A. Sloane, <a href="/A000142/b000142.txt">The first 100 factorials: Table of n, n! for n = 0..100</a>',
+    { first: 0, last: 100 },
+  ],
+  [
+    'A000203',
+    'Daniel Forgues, <a href="/A000203/b000203.txt">Table of n, a(n) for n = 1..100000</a> (first 20000 terms from N. J. A. Sloane)',
+    { first: 1, last: 100000 },
+  ],
+  [
+    'A000217',
+    'N. J. A. Sloane, <a href="/A000217/b000217.txt">Table of n, a(n) for n = 0..30000</a>',
+    { first: 0, last: 30000 },
+  ],
+  [
+    'A000290',
+    'Franklin T. Adams-Watters, <a href="/A000290/b000290.txt">The first 10000 squares: Table of n, n^2 for n = 0..10000</a>',
+    { first: 0, last: 10000 },
+  ],
+  [
+    'A000521',
+    'Seiichi Manyama, <a href="/A000521/b000521.txt">Table of n, a(n) for n = -1..10000</a> (terms -1..1000 from N. J. A. Sloane)',
+    { first: -1, last: 10000 },
+  ],
+  [
+    'A000720',
+    'Daniel Forgues, <a href="/A000720/b000720.txt">Table of n, pi(n) for n = 1..100000</a> (first 20000 terms from N. J. A. Sloane; see below for links with 823852 terms (Verma) and more (Caldwell)).',
+    { first: 1, last: 100000 },
+  ],
+  [
+    'A000959',
+    'Hugo van der Sanden, <a href="/A000959/b000959.txt">Table of n, a(n) for n = 1..200000</a> (terms 1..10000 from T. D. Noe, terms 10001..30981 from R. J. Mathar)',
+    { first: 1, last: 200000 },
+  ],
+  [
+    'A001222',
+    'Daniel Forgues, <a href="/A001222/b001222.txt">Table of n, a(n) for n = 1..100000</a> (first 10000 terms from N. J. A. Sloane)',
+    { first: 1, last: 100000 },
+  ],
+  [
+    'A001235',
+    'Shahar Amitai, <a href="/A001235/b001235.txt">Table of n, a(n) for n = 1..30000</a> (terms a(1)-a(4724) from T. D. Noe, terms a(4725)-a(10000) from Zak Seidov).',
+    { first: 1, last: 30000 },
+  ],
+  [
+    'A005132',
+    'N. J. A. Sloane, <a href="/A005132/b005132.txt">The first 100000 terms</a>',
+    undefined,
+  ],
+  [
+    'A007240',
+    'Seiichi Manyama, <a href="/A007240/b007240.txt">Table of n, a(n) for n = -1..10000</a> (terms -1..1000 from N. J. A. Sloane)',
+    { first: -1, last: 10000 },
+  ],
+  [
+    'A007318',
+    'N. J. A. Sloane, <a href="/A007318/b007318.txt">First 141 rows of Pascal\'s triangle, formatted as a simple linear sequence: (n, a(n)), n=0..10152.</a>',
+    { first: 0, last: 10152 },
+  ],
+  [
+    'A008683',
+    'Daniel Forgues, <a href="/A008683/b008683.txt">Table of n, a(n) for n = 1..100000</a> (first 10000 terms from N. J. A. Sloane)',
+    { first: 1, last: 100000 },
+  ],
+];
+
+/**
  * `/A######?fmt=json` records oeis.org served on 2026-10-01 for three of
  * {@link capturedSearchRecords}, without their section arrays.
  */
@@ -476,6 +689,38 @@ const echoCaptureRecords = {
     '%O A370071 1,3',
     '%A A370071 _Gonzalo Martínez_, Feb 08 2024',
   ].join('\n'),
+  A001235: [
+    '%I A001235 #149 Oct 19 2026 15:58:05',
+    '%S A001235 1729,4104,13832,20683,32832,39312,40033,46683,64232,65728,110656,',
+    '%T A001235 110808,134379,149389,165464,171288,195841,216027,216125,262656,',
+    '%U A001235 314496,320264,327763,373464,402597,439101,443889,513000,513856,515375,525824,558441,593047,684019,704977',
+    '%N A001235 Taxi-cab numbers: sums of 2 cubes in more than 1 way.',
+    '%H A001235 Shahar Amitai, <a href="/A001235/b001235.txt">Table of n, a(n) for n = 1..30000</a> (terms a(1)-a(4724) from T. D. Noe, terms a(4725)-a(10000) from Zak Seidov).',
+    '%K A001235 nonn,nice',
+    '%O A001235 1,1',
+    '%A A001235 _N. J. A. Sloane_',
+  ].join('\n'),
+  A004812: [
+    '%I A004812 #17 Jul 03 2025 12:07:09',
+    '%S A004812 12,1035,2058,3081,4104,5127,6150,7173,8196,9219,10242,11265,12288,',
+    '%T A004812 59060,60083,61106,62129,63152,64175,65198,66221,67244,68267,69290,',
+    '%U A004812 70313,118108,119131,120154,121177,122200,123223,124246,125269,126292,127315,128338,177156,178179,179202',
+    '%N A004812 Numbers that are the sum of 12 positive 10th powers.',
+    '%H A004812 David A. Corneth, <a href="/A004812/b004812.txt">Table of n, a(n) for n = 1..10000</a> (first 1000 terms from T. D. Noe)',
+    '%K A004812 nonn,easy',
+    '%O A004812 1,1',
+    '%A A004812 _N. J. A. Sloane_',
+  ].join('\n'),
+  A181872: [
+    '%I A181872 #43 Nov 05 2025 15:35:33',
+    '%S A181872 0,1,0,1,-3,0,1,-1,1,5,0,-5,0,1,-3,0,1,-7,0,7,0,-7,0,1,-1,0,1,-3,0,9,',
+    '%T A181872 0,-3,0,1,5,0,-5,0,1,-11,0,55,0,-77,0,11,0,-11,0,1,-1,1,13,0,-91,0,91,',
+    '%U A181872 0,-39,0,65,0,-13,0,1,-7,0,7,0,-7,0,1,1,0,-1,0,7,0,-7,0,1,1,0,-1,0,1,17,0,-51,0,357,0,-561,0,935,0,-221,0,119,0,-17,0,1,-3,0,9,0,-3,0,1,-19,0,285,0,-627,0,627,0,-2717,0,1729,0,-665,0,19,0,-19,0,1,-1,1,1,1,0,-1,0,15,0,-39,0,11,0,-11,0,1,-11,0,55,0,-77,0,11,0,-11,0,1',
+    '%N A181872 Numerators of coefficient array for minimal polynomials of sin(2*Pi/n). Rising powers of x.',
+    '%K A181872 sign,easy,frac,tabf',
+    '%O A181872 1,5',
+    '%A A181872 _Wolfdieter Lang_, Jan 13 2011',
+  ].join('\n'),
 } as const;
 
 /**
@@ -547,6 +792,15 @@ const echoCaptures = {
     'seq:1548008755920,2504730781961,4052739537881,6557470319842,10610209857723',
     'No results.',
   ],
+  '#1729 #4104 #13832': ['1729 4104 13832', 'Showing 1-7 of 7', 'A001235'],
+  '#9876543212345': ['9876543212345', 'No results.'],
+  '9876543212345': ['9876543212345', 'No results.'],
+  '-#1729 4104': ['-1729 4104', 'Showing 1-10 of 264', 'A004812'],
+  '1729 #4104': ['1729 4104', 'Showing 1-10 of 15', 'A001235'],
+  '1729 #4104 13832': ['1729 4104 13832', 'Showing 1-7 of 7', 'A001235'],
+  '#1729 4104 13832': ['seq:1729,4104,13832', 'Showing 1-2 of 2', 'A001235'],
+  '#1729 1 -1 -1 0': ['1729 1 seq:-1 seq:-1 0', 'Showing 1-10 of 341', 'A181872'],
+  '#-5': ['seq:-5', 'Too many results. Please narrow search.'],
 } as const satisfies Record<string, EchoCapture>;
 
 type EchoCapture = readonly [

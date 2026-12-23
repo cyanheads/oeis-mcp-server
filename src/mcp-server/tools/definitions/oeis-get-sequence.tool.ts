@@ -8,8 +8,8 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { formatOutline, outlineOnOverflow, type SectionMeta } from '@cyanheads/mcp-ts-core/utils';
-import { codeSpan, fence, inline, offsetLine } from '@/mcp-server/shared/markdown.js';
-import { ANumberSchema, blankAsUnset } from '@/mcp-server/shared/oeis-schemas.js';
+import { bFileLine, codeSpan, fence, inline, offsetLine } from '@/mcp-server/shared/markdown.js';
+import { ANumberSchema, BFileRangeSchema, blankAsUnset } from '@/mcp-server/shared/oeis-schemas.js';
 import { isReservedEntry } from '@/services/oeis/normalize-record.js';
 import { getOeisService } from '@/services/oeis/oeis-service.js';
 import { SECTION_NAMES, type SectionName, type SequenceRecord } from '@/services/oeis/types.js';
@@ -88,6 +88,7 @@ const SequenceOutputSchema = z.object({
     .string()
     .optional()
     .describe("URL of the entry's b-file of extended terms; oeis_get_terms reads it."),
+  bFileRange: BFileRangeSchema.optional(),
   comments: lineSection('Comment lines'),
   formulas: lineSection('Formula lines: recurrences, generating functions, closed forms'),
   examples: lineSection('Example lines; whitespace matters for triangles and tables'),
@@ -346,7 +347,8 @@ function formatSequence(result: SequenceOutput) {
   if (result.created) lines.push(`**Created:** ${inline(result.created)}`);
   if (result.modified) lines.push(`**Modified:** ${inline(result.modified)}`);
   lines.push(`**URL:** ${result.url}`);
-  if (result.bFileUrl) lines.push(`**b-file:** ${inline(result.bFileUrl)}`);
+  const bFile = bFileLine(result.bFileUrl, result.bFileRange);
+  if (bFile) lines.push(bFile);
 
   const blocks: string[] = [lines.join('\n')];
   if (result.comments) blocks.push(fencedLines('Comments', result.comments));

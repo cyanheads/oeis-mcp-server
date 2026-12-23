@@ -1,12 +1,19 @@
 /**
  * @fileoverview Parser for OEIS `/search?fmt=text` responses (the internal format): the `Search:`
- * echo, the status line, and the `%I %S %T %U %N %K %O %A` lines of each record. `%I` and `%A`
- * give a row the author, last edit, and legacy ids the JSON record carries, in the record's format.
+ * echo, the status line, and the `%I %S %T %U %N %H %K %O %A` lines of each record. `%I` and `%A`
+ * give a row the author, last edit, and legacy ids the JSON record carries, in the record's format,
+ * and `%H` gives the canonical b-file URL and contributor-labeled range when linked.
  * @module services/oeis/internal-format
  */
 
 import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
-import { isReservedEntry, splitList, stripNonWebHrefs } from './normalize-record.js';
+import {
+  findBFile,
+  isReservedEntry,
+  splitList,
+  stripNonWebHrefs,
+  toLink,
+} from './normalize-record.js';
 import type { SearchPage, SearchStatus, SequenceSummary } from './types.js';
 
 const SHOWING = /^Showing (\d+)-(\d+) of (\d+)$/;
@@ -39,6 +46,7 @@ interface RecordLines {
   data: string[];
   idLine?: string;
   keywords?: string;
+  links: string[];
   name?: string;
   offset?: string;
 }
@@ -146,6 +154,7 @@ function toSummary(aNumber: string, lines: RecordLines): SequenceSummary {
     keywords,
     ...(author && { author }),
     ...readIdLine(lines.idLine),
+    ...findBFile(aNumber, lines.links.map(toLink)),
     url: `https://oeis.org/${aNumber}`,
   };
 }
@@ -178,7 +187,7 @@ export function parseSearchText(text: string): SearchPage {
       const [, tag, aNumber = '', value = ''] = match;
       let rec = records.get(aNumber);
       if (!rec) {
-        rec = { data: [] };
+        rec = { data: [], links: [] };
         records.set(aNumber, rec);
       }
       switch (tag) {
@@ -192,6 +201,9 @@ export function parseSearchText(text: string): SearchPage {
           break;
         case 'N':
           rec.name = value;
+          break;
+        case 'H':
+          rec.links.push(value);
           break;
         case 'K':
           rec.keywords = value;

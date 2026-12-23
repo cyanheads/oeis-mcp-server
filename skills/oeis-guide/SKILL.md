@@ -4,7 +4,7 @@ description: Use oeis_* tools to verify an integer sequence against an OEIS entr
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.0"
+  version: "1.1"
 ---
 
 ## Scope
@@ -20,6 +20,7 @@ Use the A-number returned by `oeis_identify_sequence` or `oeis_search_sequences`
 - Before naming a candidate as the match, compare the supplied terms with their exact signed values at the expected indices, then read the entry's definition or formulas for agreement with how the terms were generated, when known. If multiple candidates still fit, report the ambiguity.
 - After a term-search miss, account for search coverage: OEIS looks for runs in its short data lines. For a run later in a known candidate, use `oeis_get_terms` at the relevant indices and compare the returned `n` values as well as the terms.
 - Before concluding that terms are absent, check the source and read notices for coverage. A short or empty b-file slice can leave the requested indices unread. Follow the returned continuation or the notice before concluding that the published terms end there.
+- Summary rows and sequence records may report a contributor-labeled `bFileRange` alongside `bFileUrl`. Use it to prioritize candidates without extra requests, but treat `oeis_get_terms` as authoritative for actual b-file coverage.
 
 ## Workflows
 

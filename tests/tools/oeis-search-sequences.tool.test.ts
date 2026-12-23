@@ -19,6 +19,7 @@ import {
 import { OeisService } from '@/services/oeis/oeis-service.js';
 import { cpuMs } from '../fixtures/cpu-time.js';
 import {
+  capturedBFileSearchRecords,
   capturedEcho,
   capturedSearchRecords,
   clampedSearchPage,
@@ -49,6 +50,8 @@ type Result = Awaited<ReturnType<typeof runToolContract>>;
 type Row = {
   aNumber: string;
   author?: string;
+  bFileRange?: { first: number; last: number };
+  bFileUrl?: string;
   firstIndex: number;
   keywords: string[];
   legacyIds?: string[];
@@ -133,14 +136,33 @@ describe('oeis_search_sequences', () => {
     });
 
     it.each([
+      ['0', 0],
+      ['20', 20],
+      [' 50 ', 50],
+    ])('accepts canonical integer string start %j as %i', (start, expected) => {
+      expect(oeisSearchSequences.input.parse({ query: 'a', start }).start).toBe(expected);
+    });
+
+    it.each([
       ['not a multiple of ten', 5],
+      ['a string not a multiple of ten', '15'],
       ['past the anonymous window', 110],
       ['negative', -10],
       ['fractional', 10.5],
-      ['a numeric string', '20'],
+      ['non-canonical numeric string', '020'],
       ['null', null],
     ])('rejects start that is %s', (_label, start) => {
       expect(oeisSearchSequences.input.safeParse({ query: 'a', start }).success).toBe(false);
+    });
+
+    it('accepts start as a string and null optional fields through the contract', async () => {
+      const { calls, result } = await search(
+        { query: 'catalan', sort: null, start: '20' },
+        page(syntheticSearchPage({ count: 3, firstRow: 21, total: 23 })),
+      );
+      expect(result.isError).toBeUndefined();
+      expect(queryOf(calls[0]).get('start')).toBe('20');
+      expect(structured(result)).toMatchObject({ sort: 'relevance', start: 20 });
     });
 
     it('answers a blank query with invalid_arguments and no request', async () => {
@@ -237,9 +259,44 @@ describe('oeis_search_sequences', () => {
           modified: '2026-09-15T21:11:07-04:00',
           legacyIds: ['M1459', 'N0577'],
           url: 'https://oeis.org/A000108',
+          bFileUrl: 'https://oeis.org/A000108/b000108.txt',
         },
-        expect.objectContaining({ aNumber: 'A000045', firstIndex: 0 }),
+        expect.objectContaining({
+          aNumber: 'A000045',
+          firstIndex: 0,
+          bFileUrl: 'https://oeis.org/A000045/b000045.txt',
+        }),
       ]);
+    });
+
+    it('carries bFileUrl and bFileRange on both surfaces with GFM autolinking intact', async () => {
+      const body = searchPageText({
+        query: 'keyword:core',
+        status: 'Showing 1-4 of 4',
+        records: [
+          capturedBFileSearchRecords.A000045,
+          capturedBFileSearchRecords.A000521,
+          capturedBFileSearchRecords.A005132,
+          capturedBFileSearchRecords.A181630,
+        ],
+      });
+      const { result } = await search({ query: 'keyword:core' }, page(body));
+      expect(result.isError).toBeUndefined();
+      expect(rows(result).map((r) => [r.aNumber, r.bFileUrl, r.bFileRange])).toEqual([
+        ['A000045', 'https://oeis.org/A000045/b000045.txt', { first: 0, last: 2000 }],
+        ['A000521', 'https://oeis.org/A000521/b000521.txt', { first: -1, last: 10000 }],
+        ['A005132', 'https://oeis.org/A005132/b005132.txt', undefined],
+        ['A181630', undefined, undefined],
+      ]);
+      const text = textOf(result);
+      expect(text).toContain('**b-file:** https://oeis.org/A000045/b000045.txt (n = 0..2000)');
+      expect(text).toContain('**b-file:** https://oeis.org/A000521/b000521.txt (n = -1..10000)');
+      expect(text).toContain('**b-file:** https://oeis.org/A005132/b005132.txt\n');
+      expect(text).not.toContain('b181630.txt');
+      const { html } = render(text);
+      expect(elements(html, 'a')).toContain('<a href="https://oeis.org/A000045/b000045.txt">');
+      expect(elements(html, 'a')).toContain('<a href="https://oeis.org/A000521/b000521.txt">');
+      expect(elements(html, 'a')).toContain('<a href="https://oeis.org/A005132/b005132.txt">');
     });
 
     it('carries author, modified, and legacyIds on each row, and leaves out what a row lacks', async () => {
@@ -472,14 +529,25 @@ describe('oeis_search_sequences', () => {
       ['1,2,3', 'seq:1,2,3'],
       ['1 2 3', 'seq:1,2,3'],
       ['-1, 2, -3', 'seq:-1,2,-3'],
-      ['42', '42'],
-      // OEIS matches a lone bare number in an entry's text too, so it gets no data-line sentence.
-      ['739104628351907', '739104628351907'],
     ])(
-      'answers a numbers-only query %j, echoed %j, with term-run advice, not a pointer to identify',
+      'answers a multi-term query %j, echoed %j, with term-run advice, not a pointer to identify',
       async (query, echo) => {
         const noHits = searchPageText({ query: echo, status: 'No results.' });
         expect(await noticeFor({ query }, noHits)).toBe(NUMBERS);
+      },
+    );
+
+    it.each([
+      ['42', '42'],
+      ['739104628351907', '739104628351907'],
+      ['#9876543212345', '9876543212345'],
+      ['seq:42', 'seq:42'],
+      ['"#1729"', '1729'],
+    ])(
+      'answers a lone number or single short seq: query %j, echoed %j, with the loosening advice',
+      async (query, echo) => {
+        const noHits = searchPageText({ query: echo, status: 'No results.' });
+        expect(await noticeFor({ query }, noHits)).toBe(LOOSEN);
       },
     );
 
@@ -611,13 +679,13 @@ describe('oeis_search_sequences', () => {
       });
 
       it.each([
-        ['a seq: prefix', `seq:${F60_64.replaceAll(' ', ',')}`],
-        ['a signed: prefix', `signed:${F60_64.replaceAll(' ', ',')}`],
-        ['a seq: prefix on a single large term', 'seq:10610209857723'],
+        ['a seq: prefix', `seq:${F60_64.replaceAll(' ', ',')}`, PAST_DATA_LINE],
+        ['a signed: prefix', `signed:${F60_64.replaceAll(' ', ',')}`, PAST_DATA_LINE],
+        ['a seq: prefix on a single large term', 'seq:10610209857723', DATA_LINE],
       ])(
         'names the data line for a run written with %s, which OEIS echoes as written',
-        async (_case, query) => {
-          await zeroHitNotice({ query }, PAST_DATA_LINE, query);
+        async (_case, query, expected) => {
+          await zeroHitNotice({ query }, expected, query);
         },
       );
 
@@ -800,6 +868,64 @@ describe('oeis_search_sequences', () => {
       ])('adds no split notice to an echo with %s', async (_case, echo) => {
         const noHits = searchPageText({ query: echo, status: 'No results.' });
         expect(await noticeFor({ query: echo }, noHits)).toBe(LOOSEN);
+      });
+
+      it('adds no split notice to #n word searches or -#n exclusions', async () => {
+        await captured('#1729 #4104 #13832', undefined);
+        await captured('-#1729 4104', paging(264));
+        await captured('1729 #4104', paging(15));
+        await captured('1729 #4104 13832', undefined);
+        await captured('#1729 4104 13832', undefined);
+        await captured('#-5', TOO_MANY);
+
+        const authorHash = searchPageText({
+          query: 'author:sloane 1729 4104',
+          status: 'Showing 1-1 of 1',
+          records: [moebiusSearchRecord],
+        });
+        const { result } = await search({ query: 'author:Sloane #1729 #4104' }, page(authorHash));
+        expect(structured(result).notice).toBeUndefined();
+      });
+
+      it('aligns duplicate digits positionally between #n and bare numbers', async () => {
+        const echo = '1729 1729 4104';
+        const hit = searchPageText({
+          query: echo,
+          status: 'Showing 1-1 of 1',
+          records: [moebiusSearchRecord],
+        });
+        // `#1729` separates the two bare numbers: no adjacent term tokens → no split notice.
+        const separated = await search({ query: '1729 #1729 4104' }, page(hit));
+        expect(structured(separated.result).notice).toBeUndefined();
+        // `#1729` is first, leaving bare `1729 4104` adjacent → split notice without a whole-query run.
+        const adjacent = await search({ query: '#1729 1729 4104' }, page(hit));
+        expect(structured(adjacent.result).notice).toBe(splitNotice());
+        expect(textOf(adjacent.result)).toContain(`> ${splitNotice()}`);
+
+        // Joined leading bare run followed by `#1729` with duplicate digit: `#1729` still aligns to hash.
+        expect(readEcho('seq:1,2,3,1729 1729', '1 2 3 1729 #1729')).toEqual({});
+        // Leading `#n` folded into a synthesized `seq:` run followed by a later bare split pair
+        // (live-verified: `#1729 4104 13832 prime 1729 4104` → `seq:1729,4104,13832 prime 1729 4104`).
+        expect(
+          readEcho('seq:1729,4104,13832 prime 1729 4104', '#1729 4104 13832 prime 1729 4104'),
+        ).toEqual({ splitNotice: splitNotice() });
+        // Explicit `seq:` or comma-joined run must not consume a following `#n` with the same digits.
+        expect(readEcho('seq:1729,4104 1729 1729', 'seq:1729,4104 #1729 1729')).toEqual({});
+        expect(readEcho('seq:1729,4104 1729 1729', '1729,4104 #1729 1729')).toEqual({});
+        // Parenthesized `#n` (live-verified: OEIS strips `(` / `)` around `#n`).
+        expect(readEcho('1729 4104', '(#1729) 4104')).toEqual({});
+        expect(readEcho('1729 4104 01729 4104', '(#1729) #4104 | #01729 4104')).toEqual({});
+        // Direct readEcho(effectiveQuery) without query remains backward-compatible.
+        expect(readEcho('14 42')).toEqual({ splitNotice: splitNotice('14,42') });
+      });
+
+      it('flags genuinely split numbers beside #n without suggesting a whole-query run', async () => {
+        await captured('#1729 1 -1 -1 0', `${splitNotice()} ${paging(341)}`);
+      });
+
+      it('answers lone #n and lone bare integers on zero-hit with the loosening notice', async () => {
+        await captured('#9876543212345', LOOSEN);
+        await captured('9876543212345', LOOSEN);
       });
     });
   });
@@ -1249,16 +1375,21 @@ describe('oeis_search_sequences', () => {
      * the full span the cost grows less than 256-fold (64-fold when linear, 4,096-fold when
      * quadratic).
      */
-    function expectLinear(shape: (chars: number) => string, from: number) {
+    function expectLinear(
+      shape: (chars: number) => string | readonly [echo: string, query: string],
+      from: number,
+    ) {
       const REPEAT = 20;
       const SAMPLES = 3;
       const fastest: number[] = [];
-      readEcho(shape(from));
+      const run = (input: string | readonly [string, string]) =>
+        typeof input === 'string' ? readEcho(input) : readEcho(input[0], input[1]);
+      run(shape(from));
       for (let chars = from; chars <= from * 64; chars *= 2) {
-        const echo = shape(chars);
+        const input = shape(chars);
         const spent = Array.from({ length: SAMPLES }, () =>
           cpuMs(() => {
-            for (let i = 0; i < REPEAT; i++) readEcho(echo);
+            for (let i = 0; i < REPEAT; i++) run(input);
           }),
         );
         const ms = Math.min(...spent);
@@ -1287,6 +1418,26 @@ describe('oeis_search_sequences', () => {
         1_000,
       ],
     ])('reads an echo of %s in linear time', (_shape, shape, from) => {
+      expectLinear(shape, from);
+    });
+
+    it.each<[string, (chars: number) => readonly [string, string], number]>([
+      [
+        'mismatched numeric query and echo',
+        (chars) => ['2 '.repeat(chars / 2), '1 '.repeat(chars / 2)],
+        1_000,
+      ],
+      [
+        'repeated #n tokens matching the echo',
+        (chars) => ['1 '.repeat(chars / 2), '#1 '.repeat(chars / 3)],
+        1_000,
+      ],
+      [
+        'unclosed quote in query',
+        (chars) => ['1 '.repeat(chars / 2), `"${'#1 '.repeat(chars / 3)}`],
+        1_000,
+      ],
+    ])('aligns %s in linear time', (_label, shape, from) => {
       expectLinear(shape, from);
     });
   });

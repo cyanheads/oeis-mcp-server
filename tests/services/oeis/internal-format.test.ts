@@ -12,6 +12,8 @@ import { normalizeRecord } from '@/services/oeis/normalize-record.js';
 import type { SequenceSummary } from '@/services/oeis/types.js';
 import { cpuMs } from '../../fixtures/cpu-time.js';
 import {
+  capturedBFileLinkCases,
+  capturedBFileSearchRecords,
   capturedRecordJson,
   capturedSearchRecords,
   catalanSearchRecord,
@@ -120,6 +122,7 @@ describe('parseSearchText', () => {
         [
           'aNumber',
           'author',
+          'bFileUrl',
           'firstIndex',
           'keywords',
           'legacyIds',
@@ -542,6 +545,87 @@ describe('parseSearchText', () => {
           '  <a href="javascript:alert(1)">Eve</a> and <a href="/wiki/User:X">X</a>, Jan 01 2020  ',
         )?.author,
       ).toBe('<a>Eve</a> and <a href="/wiki/User:X">X</a>, Jan 01 2020');
+    });
+
+    it('reads %H b-file URL and range from captured search records', () => {
+      const rows = pageOf(
+        capturedBFileSearchRecords.A000045,
+        capturedBFileSearchRecords.A000105,
+        capturedBFileSearchRecords.A007318,
+        capturedBFileSearchRecords.A000521,
+        capturedBFileSearchRecords.A005132,
+        capturedBFileSearchRecords.A181630,
+      ).rows;
+      expect(rows.map((r) => [r.aNumber, r.bFileUrl, r.bFileRange])).toEqual([
+        ['A000045', 'https://oeis.org/A000045/b000045.txt', { first: 0, last: 2000 }],
+        ['A000105', 'https://oeis.org/A000105/b000105.txt', { first: 0, last: 59 }],
+        ['A007318', 'https://oeis.org/A007318/b007318.txt', { first: 0, last: 10152 }],
+        ['A000521', 'https://oeis.org/A000521/b000521.txt', { first: -1, last: 10000 }],
+        ['A005132', 'https://oeis.org/A005132/b005132.txt', undefined],
+        ['A181630', undefined, undefined],
+      ]);
+      expect(rows[4]).not.toHaveProperty('bFileRange');
+      expect(rows[5]).not.toHaveProperty('bFileUrl');
+      expect(rows[5]).not.toHaveProperty('bFileRange');
+    });
+
+    it.each(capturedBFileLinkCases)(
+      'parses captured %%H line for %s identically to normalizeRecord',
+      (aNumber, line, expectedRange) => {
+        const rec = [
+          `%S ${aNumber} 1,2,3`,
+          `%N ${aNumber} Name`,
+          `%H ${aNumber} ${line}`,
+          `%K ${aNumber} nonn`,
+          `%O ${aNumber} 0,1`,
+        ].join('\n');
+        const row = rowOf(rec);
+        expect(row?.bFileUrl).toBe(`https://oeis.org/${aNumber}/b${aNumber.slice(1)}.txt`);
+        expect(row?.bFileRange).toEqual(expectedRange);
+      },
+    );
+
+    it('handles %H edge cases: negative bounds, HTML tags, invalid ranges, unrelated/other-entry links, and multiple own links', () => {
+      const rowFromLinks = (links: string[]) =>
+        rowOf(
+          [
+            '%S A000045 0,1,1',
+            '%N A000045 Fibonacci',
+            ...links.map((l) => `%H A000045 ${l}`),
+            '%K A000045 nonn',
+            '%O A000045 0,4',
+          ].join('\n'),
+        );
+
+      expect(
+        rowFromLinks(['<a href="/A000045/b000045.txt">Table for n = -10..-1</a>'])?.bFileRange,
+      ).toEqual({ first: -10, last: -1 });
+      expect(
+        rowFromLinks(['<a href="/A000045/b000045.txt">Table for <i>n</i> = 0..1000</a>'])
+          ?.bFileRange,
+      ).toEqual({ first: 0, last: 1000 });
+      for (const bad of ['n = 10..5', 'n = 0..9007199254740992', 'n = 0..10,000']) {
+        const r = rowFromLinks([`<a href="/A000045/b000045.txt">${bad}</a>`]);
+        expect(r?.bFileUrl).toBe('https://oeis.org/A000045/b000045.txt');
+        expect(r).not.toHaveProperty('bFileRange');
+      }
+      const foreign = rowFromLinks([
+        '<a href="https://example.org/x">n = 0..100</a>',
+        '<a href="/A000046/b000046.txt">n = 0..200</a>',
+        '<a href="https://example.org/A000045/b000045.txt">n = 0..300</a>',
+        '<a href="javascript:/A000045/b000045.txt">n = 0..400</a>',
+      ]);
+      expect(foreign).not.toHaveProperty('bFileUrl');
+      expect(foreign).not.toHaveProperty('bFileRange');
+
+      const multi = rowFromLinks([
+        '<a href="https://example.org/x">n = 0..99</a>',
+        '<a href="/A000045/b000045.txt">First 2000 terms</a>',
+        '<a href="/A000045/b000045.txt">Table for n = 0..2000</a>',
+        '<a href="/A000045/b000045.txt">Mirror n = 0..5000</a>',
+      ]);
+      expect(multi?.bFileUrl).toBe('https://oeis.org/A000045/b000045.txt');
+      expect(multi?.bFileRange).toEqual({ first: 0, last: 2000 });
     });
 
     it('reads %I and %A lines of 5k, 20k, and 80k characters in time linear in their length', () => {

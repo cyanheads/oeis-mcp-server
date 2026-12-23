@@ -13,12 +13,52 @@ export const PAGE_SIZE = 10;
 /** Highest `start` an anonymous `/search` call can page to (results 101–110). */
 export const MAX_START = 100;
 
-/** Reads a blank string from a form client as "unset" so the default or absence applies. */
-export const blankAsUnset = <T extends z.ZodType>(schema: T) =>
-  z.preprocess(
-    (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
-    schema,
-  );
+/** Comma or Unicode mandatory line break: stops a lone string from being wrapped as a 1-item list. */
+const LIST_SEPARATOR = /[,\n\v\f\r\x85\p{Zl}\p{Zp}]/u;
+
+/** Unwraps optional/default/nullable/readonly wrappers to inspect the underlying value type. */
+function unwrapSchema(schema: z.ZodType): unknown {
+  let current: unknown = schema;
+  while (
+    current instanceof z.ZodOptional ||
+    current instanceof z.ZodDefault ||
+    current instanceof z.ZodNullable ||
+    current instanceof z.ZodReadonly
+  ) {
+    current = current.unwrap();
+  }
+  return current;
+}
+
+/**
+ * Reads a blank string from a form client as `undefined` so the default or absence applies, and
+ * performs the one-to-one string repairs `mcp-ts-core` skips behind a `z.preprocess()`:
+ * - `ZodNumber`: canonical safe decimal integer string (`"50"`, `"-5"`, `" 50 "`) → `number`
+ * - `ZodBoolean`: exact `"true"` / `"false"` (trimmed) → `boolean`
+ * - `ZodArray`: lone non-JSON string without `,` or Unicode line break → `[value]` (untrimmed),
+ *   leaving JSON-opening strings (`[` / `{`) for `mcp-ts-core`'s `stringified_array` repair.
+ */
+export const blankAsUnset = <T extends z.ZodType>(schema: T) => {
+  const inner = unwrapSchema(schema);
+  return z.preprocess((value) => {
+    if (typeof value !== 'string') return value;
+    const trimmed = value.trim();
+    if (trimmed === '') return;
+    if (inner instanceof z.ZodNumber) {
+      const n = Number(trimmed);
+      return Number.isSafeInteger(n) && String(n) === trimmed ? n : value;
+    }
+    if (inner instanceof z.ZodBoolean) {
+      return trimmed === 'true' ? true : trimmed === 'false' ? false : value;
+    }
+    if (inner instanceof z.ZodArray) {
+      return !trimmed.startsWith('[') && !trimmed.startsWith('{') && !LIST_SEPARATOR.test(value)
+        ? [value]
+        : value;
+    }
+    return value;
+  }, schema);
+};
 
 /**
  * Normalizes A-number input to the zero-padded form: trims, decodes `%XX` escapes (a URL inside a
@@ -68,6 +108,16 @@ export const pageStartSchema = blankAsUnset(
   z.number().int().min(0).max(MAX_START).multipleOf(PAGE_SIZE).default(0),
 );
 
+/** Contributor-labeled index range parsed from an entry's own b-file link text. */
+export const BFileRangeSchema = z
+  .object({
+    first: z.number().int().describe('First index n named in the b-file link label.'),
+    last: z.number().int().describe('Last index n named in the b-file link label.'),
+  })
+  .describe(
+    "Contributor-labeled index range parsed from the entry's b-file link text (e.g. n = 0..2000), not a verified range; oeis_get_terms is authoritative for actual b-file coverage.",
+  );
+
 /** One summary row from search, identify, and cross-reference results. */
 export const SequenceSummarySchema = z.object({
   aNumber: z
@@ -109,6 +159,13 @@ export const SequenceSummarySchema = z.object({
       'When the entry was last edited, ISO 8601 with offset, e.g. "2026-09-23T16:08:09-04:00"; absent when OEIS sends no readable edit time.',
     ),
   url: z.string().describe('Sequence page on oeis.org; cite it wherever the entry is reused.'),
+  bFileUrl: z
+    .string()
+    .optional()
+    .describe(
+      "URL of the entry's b-file of extended terms when linked; absent when the entry has no b-file link. oeis_get_terms reads it.",
+    ),
+  bFileRange: BFileRangeSchema.optional(),
 });
 
 /** Enrichment block for `/search`-backed paged lists (search, identify, cross-references). */

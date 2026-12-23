@@ -261,8 +261,64 @@ describe('oeis_get_sequence', () => {
       }
     });
 
-    it('rejects an unknown section name and a non-array sections value', async () => {
-      for (const sections of [['formula'], ['Formulas'], ['formulas', 'bogus'], 'formulas', 7]) {
+    it('accepts a lone section name string and stringified sections/fromItem through the contract', async () => {
+      expect(
+        oeisGetSequence.input.parse({ aNumber: 'A45', sections: 'formulas' }).sections,
+      ).toEqual(['formulas']);
+      const lone = await fetchSequence({ aNumber: 'A45', sections: 'formulas' }, ok());
+      expect(lone.result.isError).toBeUndefined();
+      expect(structured(lone.result).formulas).toBeInstanceOf(Array);
+
+      const stringified = await fetchSequence(
+        {
+          aNumber: 'A45',
+          sections: '["formulas","programs"]',
+          fromItem: '{"section":"formulas","index":0}',
+        },
+        ok(),
+      );
+      expect(stringified.result.isError).toBeUndefined();
+      expect(structured(stringified.result).formulas).toBeInstanceOf(Array);
+      expect(structured(stringified.result).programs).toBeInstanceOf(Array);
+
+      const combined = await fetchSequence(
+        {
+          aNumber: 'A45',
+          sections: 'formulas',
+          fromItem: '{"section":"formulas","index":0}',
+        },
+        ok(),
+      );
+      expect(combined.result.isError).toBeUndefined();
+
+      const nestedIndex = await fetchSequence(
+        {
+          aNumber: 'A45',
+          sections: ['formulas'],
+          fromItem: { section: 'formulas', index: '0' },
+        },
+        ok(),
+      );
+      expect(nestedIndex.result.isError).toBeUndefined();
+
+      const withNulls = await fetchSequence(
+        { aNumber: 'A45', sections: null, fromItem: null },
+        ok(),
+      );
+      expect(withNulls.result.isError).toBeUndefined();
+    });
+
+    it('rejects an unknown section name, comma/newline lists, padded lone names, and non-array sections values', async () => {
+      for (const sections of [
+        ['formula'],
+        ['Formulas'],
+        ['formulas', 'bogus'],
+        'bogus',
+        ' formulas ',
+        'formulas,programs',
+        'formulas\nprograms',
+        7,
+      ]) {
         const { calls, result } = await fetchSequence({ aNumber: 'A45', sections }, ok());
         expect(errorOf(result).code).toBe(JsonRpcErrorCode.InvalidParams);
         expect(calls).toHaveLength(0);
@@ -291,6 +347,7 @@ describe('oeis_get_sequence', () => {
         revision: 902,
         url: 'https://oeis.org/A000045',
         bFileUrl: 'https://oeis.org/A000045/b000045.txt',
+        bFileRange: { first: 0, last: 2000 },
       });
       expect(out.terms).toEqual([
         '0',
@@ -380,7 +437,38 @@ describe('oeis_get_sequence', () => {
       expect(out.author).toBeUndefined();
       expect(out.legacyIds).toBeUndefined();
       expect(out.bFileUrl).toBeUndefined();
+      expect(out.bFileRange).toBeUndefined();
       for (const name of SECTION_NAMES) expect(out[name]).toEqual([]);
+    });
+
+    it('renders bFileRange on full, outline, and cut responses with GFM autolinking intact', async () => {
+      const full = await fetchSequence({ aNumber: 'A000045' }, ok());
+      expect(structured(full.result).bFileRange).toEqual({ first: 0, last: 2000 });
+      expect(textOf(full.result)).toContain(
+        '**b-file:** https://oeis.org/A000045/b000045.txt (n = 0..2000)',
+      );
+      expect(elements(render(textOf(full.result)).html, 'a')).toContain(
+        '<a href="https://oeis.org/A000045/b000045.txt">',
+      );
+
+      const outline = await fetchSequence({ aNumber: 'A000108' }, ok(catalanRecordJson));
+      expect(structured(outline.result)).toMatchObject({
+        kind: 'outline',
+        bFileUrl: 'https://oeis.org/A000108/b000108.txt',
+        bFileRange: { first: 0, last: 1000 },
+      });
+      expect(textOf(outline.result)).toContain(
+        '**b-file:** https://oeis.org/A000108/b000108.txt (n = 0..1000)',
+      );
+
+      const { pages } = await walkSelection(catalanRecordJson, 'A000108', ['links']);
+      expect(pages.length).toBeGreaterThan(1);
+      for (const part of pages) {
+        expect(structured(part).bFileRange).toEqual({ first: 0, last: 1000 });
+        expect(textOf(part)).toContain(
+          '**b-file:** https://oeis.org/A000108/b000108.txt (n = 0..1000)',
+        );
+      }
     });
 
     it('renders every empty section as None. and drops the optional labels', async () => {

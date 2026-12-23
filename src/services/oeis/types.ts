@@ -3,12 +3,22 @@
  * @module services/oeis/types
  */
 
+/** Contributor-labeled index range parsed from an entry's own b-file link text (`n = first..last`). */
+export interface BFileRange {
+  first: number;
+  last: number;
+}
+
 /** One summary row parsed from a `/search?fmt=text` page. */
 export interface SequenceSummary {
   /** Zero-padded A-number, e.g. `A000108`. */
   aNumber: string;
   /** Author line from `%A`, as the record's `author`; absent on a reserved or recycled A-number. */
   author?: string;
+  /** Contributor-labeled index range from the entry's own `%H` b-file link text, when present. */
+  bFileRange?: BFileRange;
+  /** Absolute b-file URL when a `%H` line points at `/A######/b######.txt`. */
+  bFileUrl?: string;
   /** First integer of `offset`: the index n of the first term. Absent with `offset`. */
   firstIndex?: number;
   /** Keyword flags from `%K`. */
@@ -111,6 +121,8 @@ export type SectionName = (typeof SECTION_NAMES)[number];
 export interface SequenceCore {
   aNumber: string;
   author?: string;
+  /** Contributor-labeled index range from the entry's own `link` b-file line, when present. */
+  bFileRange?: BFileRange;
   /** Absolute b-file URL when a `link` line points at `/A######/b######.txt`. */
   bFileUrl?: string;
   created?: string;

@@ -51,45 +51,110 @@ const KNOWN_PREFIXES = new Set([
 
 /** One token of the `Search:` echo: a quoted phrase, other non-space text, or a lone `"`. */
 const ECHO_TOKEN = /"[^"]*"|[^\s"]+|"/g;
+/** One token of the raw query outside quoted phrases (an unclosed `"` consumes to end, as OEIS does). */
+const QUERY_TOKEN = /"[^"]*(?:"|$)|[^\s"|()]+/g;
 /**
  * An echo token that holds terms: `seq:` or `signed:` and terms (integers or `_`) joined by commas,
- * or a bare integer. OEIS echoes bare numbers separated by commas as one `seq:` run; with spaces
- * alone, a negative term after the first starts a new run and a run of fewer than three numbers is
- * left unjoined (`14 42` → `14 42`, `1 2 -5 14 42 132` → `1 2 seq:-5,14,42,132`).
+ * or a bare unsigned integer. OEIS always echoes negative terms with `seq:`/`signed:` (`-42` →
+ * `seq:-42`), whereas a bare `-1729` in an echo is an exclusion (`-#1729 4104` → `-1729 4104`).
+ * With spaces alone, a negative term after the first starts a new run and a run of fewer than three
+ * numbers is left unjoined (`14 42` → `14 42`, `1 2 -5 14 42 132` → `1 2 seq:-5,14,42,132`).
  */
-const TERM_TOKEN = /^(?:(seq|signed):((?:-?\d+|_)(?:,(?:-?\d+|_))*)|-?\d+)$/;
+const TERM_TOKEN = /^(?:(seq|signed):((?:-?\d+|_)(?:,(?:-?\d+|_))*)|\d+)$/;
+const RAW_NUMERIC = /^(#)?(\d+)$/;
+/** Explicit term-run token in the raw query (`seq:…`, `signed:…`, or a comma-joined run). */
+const RAW_EXPLICIT_RUN = /^(?:(?:seq|signed):|(?:-?\d+|_)(?:,(?:-?\d+|_))+)/i;
 
 /** What OEIS's `Search:` echo shows about the numbers in a query. */
 export interface EchoReading {
-  /** Set when that one token is a bare integer, which OEIS matches in an entry's text as well. */
-  bare?: true;
-  /** The terms, when the whole echo is one token holding terms: OEIS matched them as one run. */
+  /** The terms, when the whole echo is one `seq:`/`signed:` token: OEIS matched them as one run. */
   run?: string[];
   /** Guidance, when two tokens holding terms are adjacent: OEIS searched them as separate runs. */
   splitNotice?: string;
 }
 
+type RawToken = { kind: 'explicit' } | { digits: string; hash: boolean; kind: 'num' };
+
 /**
- * Reads the echo token by token, a quoted phrase counting as one: a single token holding terms is
- * the run OEIS matched; two adjacent ones are numbers OEIS split apart. The split notice gives the
- * echo's terms joined by commas, `signed:` first when the first token is, as the one-run query to
- * send instead, unless the echo holds another token (a word, a phrase, another prefix).
+ * Indexes raw unsigned numeric tokens (`\d+` and `#\d+`) and explicit term runs (`seq:…`,
+ * `signed:…`, comma-joined runs) outside quoted phrases in `query` in linear time so echoed bare
+ * numbers originating from `#n` word searches are identified positionally without quadratic scans
+ * even on mismatched inputs.
  */
-export function readEcho(effectiveQuery: string): EchoReading {
+function indexRawNumerics(query: string): {
+  positions: Map<string, { head: number; indices: number[] }>;
+  raw: RawToken[];
+} {
+  const raw: RawToken[] = [];
+  const positions = new Map<string, { head: number; indices: number[] }>();
+  for (const [token] of query.matchAll(QUERY_TOKEN)) {
+    if (token.startsWith('"')) continue;
+    if (RAW_EXPLICIT_RUN.test(token)) {
+      raw.push({ kind: 'explicit' });
+      continue;
+    }
+    const match = RAW_NUMERIC.exec(token);
+    if (!match) continue;
+    const digits = match[2] ?? '';
+    const idx = raw.length;
+    raw.push({ kind: 'num', digits, hash: match[1] === '#' });
+    let entry = positions.get(digits);
+    if (!entry) {
+      entry = { head: 0, indices: [] };
+      positions.set(digits, entry);
+    }
+    entry.indices.push(idx);
+  }
+  return { positions, raw };
+}
+
+/**
+ * Reads the echo token by token, a quoted phrase counting as one: a single `seq:`/`signed:` token
+ * is the run OEIS matched (a lone bare integer is also searched as text, not a term run); two
+ * adjacent term tokens are numbers OEIS split apart. When `query` is supplied, echoed bare integers
+ * that originated from `#n` word tokens in `query` are aligned positionally in linear time and
+ * treated as non-term tokens. The split notice gives the echo's terms joined by commas, `signed:`
+ * first when the first token is, unless the echo holds any non-term token.
+ */
+export function readEcho(effectiveQuery: string, query?: string): EchoReading {
+  const indexed = query ? indexRawNumerics(query) : undefined;
+  let cursor = 0;
   const tokens = (effectiveQuery.match(ECHO_TOKEN) ?? []).map((token) => {
     const [whole, prefix, terms] = TERM_TOKEN.exec(token) ?? [];
-    return whole === undefined
-      ? undefined
-      : {
-          bare: prefix === undefined,
-          signed: prefix === 'signed',
-          terms: terms?.split(',') ?? [whole],
-        };
+    if (whole === undefined) return null;
+    if (prefix !== undefined) {
+      const list = (terms ?? '').split(',');
+      if (indexed) {
+        if (indexed.raw[cursor]?.kind === 'explicit') {
+          cursor++;
+        } else {
+          for (const term of list) {
+            const next = indexed.raw[cursor];
+            if (next?.kind === 'num' && next.digits === term) cursor++;
+          }
+        }
+      }
+      return { bare: false, signed: prefix === 'signed', terms: list };
+    }
+    const entry = indexed?.positions.get(whole);
+    if (entry) {
+      while (entry.head < entry.indices.length && (entry.indices[entry.head] ?? -1) < cursor) {
+        entry.head++;
+      }
+      const matchedIndex = entry.indices[entry.head];
+      if (matchedIndex !== undefined) {
+        entry.head++;
+        cursor = matchedIndex + 1;
+        const matched = indexed?.raw[matchedIndex];
+        if (matched?.kind === 'num' && matched.hash) return null;
+      }
+    }
+    return { bare: true, signed: false, terms: [whole] };
   });
   const [first] = tokens;
-  if (tokens.length === 1 && first) return { run: first.terms, ...(first.bare && { bare: true }) };
+  if (tokens.length === 1 && first) return first.bare ? {} : { run: first.terms };
   if (!tokens.some((token, i) => token && tokens[i + 1])) return {};
-  const run = tokens.every((token) => token !== undefined)
+  const run = tokens.every((token) => token !== null)
     ? `: "${first?.signed ? 'signed:' : ''}${tokens.flatMap((token) => token.terms).join(',')}"`
     : '';
   return {
@@ -110,9 +175,10 @@ function unknownPrefixes(query: string): string[] {
 /**
  * Composes the zero-hit guidance from the conditions that hold for the query. The requested start
  * plays no part: OEIS serves the last page for a start past the end, so "No results." at any
- * start means the query matches nothing. A query OEIS echoes as one run of terms is matched as
- * `oeis_identify_sequence` matches its terms, so it is held to the same data-line limit, except a
- * lone bare integer, which OEIS also matches in an entry's text; numbers OEIS split apart get the
+ * start means the query matches nothing. A query OEIS echoes as one `seq:`/`signed:` run of terms
+ * is matched as `oeis_identify_sequence` matches its terms, so it is held to the same data-line
+ * limit, with the drop-first/`subseq:` advice added when the run has at least two terms; a lone
+ * bare integer or `#n` falls through to the loosening advice, and numbers OEIS split apart get the
  * split notice in place of that advice, which would still split.
  */
 function zeroHitNotice(query: string, echo: EchoReading): string {
@@ -129,10 +195,12 @@ function zeroHitNotice(query: string, echo: EchoReading): string {
   }
   if (echo.splitNotice) parts.push(echo.splitNotice);
   else if (echo.run) {
-    if (!echo.bare && likelyPastDataLine(echo.run)) parts.push(DATA_LINE_SENTENCE);
-    parts.push(
-      'Drop the first term or two and retry, since sources disagree on where a sequence starts; or put subseq: before the terms to match them with other terms in between.',
-    );
+    if (likelyPastDataLine(echo.run)) parts.push(DATA_LINE_SENTENCE);
+    if (echo.run.length >= 2) {
+      parts.push(
+        'Drop the first term or two and retry, since sources disagree on where a sequence starts; or put subseq: before the terms to match them with other terms in between.',
+      );
+    }
   }
   if (!parts.length) {
     parts.push(
@@ -218,7 +286,7 @@ export const oeisSearchSequences = tool('oeis_search_sequences', {
     if (page.total !== undefined) ctx.enrich.total(page.total);
     ctx.enrich({ shown: page.rows.length });
     const start = page.start ?? input.start;
-    const echo = readEcho(page.effectiveQuery);
+    const echo = readEcho(page.effectiveQuery, input.query);
 
     const notices: string[] = [];
     if (start < input.start) {

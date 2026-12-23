@@ -140,11 +140,26 @@ describe('oeis_get_terms', () => {
     );
 
     it.each([
+      ['50', 50],
+      [' 50 ', 50],
+      ['9007199254740991', Number.MAX_SAFE_INTEGER],
+    ])('accepts canonical integer string limit %j as %i', (limit, expected) => {
+      expect(oeisGetTerms.input.parse({ aNumber: 'A45', limit }).limit).toBe(expected);
+    });
+
+    it.each([
       ['zero', 0],
+      ['zero string', '0'],
       ['negative', -1],
       ['past the safe-integer bound', Number.MAX_SAFE_INTEGER + 1],
+      ['unsafe integer string', '9007199254740992'],
       ['fractional', 10.5],
-      ['a numeric string', '50'],
+      ['fractional string', '50.5'],
+      ['scientific notation string', '1e2'],
+      ['leading-plus string', '+5'],
+      ['leading-zero string', '05'],
+      ['negative-zero string', '-0'],
+      ['non-numeric string', 'abc'],
       ['null', null],
     ])('rejects limit that is %s', (_label, limit) => {
       expect(oeisGetTerms.input.safeParse({ aNumber: 'A45', limit }).success).toBe(false);
@@ -183,12 +198,41 @@ describe('oeis_get_terms', () => {
     });
 
     it.each([
+      ['5', 5],
+      ['-5', -5],
+      [' 0 ', 0],
+    ])('accepts canonical integer string fromIndex %j as %i', (fromIndex, expected) => {
+      expect(oeisGetTerms.input.parse({ aNumber: 'A45', fromIndex }).fromIndex).toBe(expected);
+    });
+
+    it.each([
       ['fractional', 1.5],
-      ['a numeric string', '5'],
+      ['fractional string', '5.5'],
+      ['non-canonical numeric string', '-0'],
+      ['leading-plus string', '+5'],
+      ['leading-zero string', '05'],
+      ['unsafe integer string', '9007199254740993'],
       ['null', null],
       ['a word', 'start'],
     ])('rejects fromIndex that is %s', (_label, fromIndex) => {
       expect(oeisGetTerms.input.safeParse({ aNumber: 'A45', fromIndex }).success).toBe(false);
+    });
+
+    it('accepts combined string inputs and null optionals through the contract', async () => {
+      const { result } = await getTerms(
+        { aNumber: '45', limit: '50', fromIndex: '-5' },
+        bFile(fibonacciBFile),
+      );
+      expect(result.isError).toBeUndefined();
+      expect(structured(result)).toMatchObject({ aNumber: 'A000045', cap: 50 });
+      expect(ns(result)).toEqual(Array.from({ length: 15 }, (_, i) => i));
+
+      const withNulls = await getTerms(
+        { aNumber: '45', limit: null, fromIndex: null },
+        bFile(fibonacciBFile),
+      );
+      expect(withNulls.result.isError).toBeUndefined();
+      expect(structured(withNulls.result)).toMatchObject({ cap: 100 });
     });
 
     it('answers a rejected A-number with invalid_arguments and no request', async () => {

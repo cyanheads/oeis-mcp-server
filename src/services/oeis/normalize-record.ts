@@ -6,7 +6,7 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
-import type { SequenceLink, SequenceProgram, SequenceRecord } from './types.js';
+import type { BFileRange, SequenceLink, SequenceProgram, SequenceRecord } from './types.js';
 
 const OEIS_ORIGIN = 'https://oeis.org';
 const lines = z.array(z.string()).optional();
@@ -152,8 +152,20 @@ function stripTags(text: string): string {
   return out + text.slice(from);
 }
 
+/**
+ * Contributor-labeled index range inside an entry's own b-file link text, e.g. `n = 0..2000`,
+ * `n=0..10152.`, or `n = -1..10000`. Skips flattened-triangle row ranges (`Rows n = 0..100 …`).
+ */
+const BFILE_RANGE = /(?<!\b[Rr]ows?\s+)\bn\s*=\s*(-?\d+)\s*\.\.\s*(-?\d+)/;
+/**
+ * Trailing syntax that turns an apparent integer upper bound into a formatted number or expression
+ * (`10,000`, `10_000`, `10.5`, `1e4`, `10^4`, `2^16-1`, `2*10^4`, `100+50`, `100/2`), while
+ * keeping sentence punctuation (`n=0..10152.`) and author dashes (`n = 0..1000 - Author`).
+ */
+const BFILE_RANGE_TRAILING_MODIFIER = /^(?:\d|[.,_]\d|[eE][+-]?\d|\s*[\^*+/]|\s*-\s*\d)/;
+
 /** Decodes one link line: its text with tags stripped, and the absolute web URL of each href. */
-function toLink(line: string): SequenceLink {
+export function toLink(line: string): SequenceLink {
   const urls: string[] = [];
   for (const match of line.matchAll(HREF)) {
     const url = toWebUrl(match[1] ?? '');
@@ -162,15 +174,43 @@ function toLink(line: string): SequenceLink {
   return { text: stripNonWebHrefs(decodeEntities(stripTags(line))).trim(), urls };
 }
 
-function findBFileUrl(aNumber: string, links: SequenceLink[]): string | undefined {
+function parseBFileRange(text: string): BFileRange | undefined {
+  const match = BFILE_RANGE.exec(text);
+  if (!match) return;
+  if (BFILE_RANGE_TRAILING_MODIFIER.test(text.slice(match.index + match[0].length))) return;
+  const first = Number(match[1]);
+  const last = Number(match[2]);
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first > last) return;
+  return { first, last };
+}
+
+/**
+ * Finds the entry's own canonical b-file URL and contributor-labeled range from decoded link lines.
+ * Only links pointing at `/A######/b######.txt` on `oeis.org` / `www.oeis.org` match; when several
+ * lines do, the first yielding a valid `n = first..last` range supplies `bFileRange`.
+ */
+export function findBFile(
+  aNumber: string,
+  links: readonly SequenceLink[],
+): { bFileRange?: BFileRange; bFileUrl?: string } {
   const path = `/${aNumber}/b${aNumber.slice(1)}.txt`;
-  const pointsAtBFile = links
-    .flatMap((link) => link.urls)
-    .some((url) => {
+  let matched = false;
+  let bFileRange: BFileRange | undefined;
+  for (const link of links) {
+    const isOwnBFile = link.urls.some((url) => {
       const { hostname, pathname } = new URL(url);
       return (hostname === 'oeis.org' || hostname === 'www.oeis.org') && pathname === path;
     });
-  return pointsAtBFile ? `${OEIS_ORIGIN}${path}` : undefined;
+    if (!isOwnBFile) continue;
+    matched = true;
+    bFileRange ??= parseBFileRange(link.text);
+    if (bFileRange) break;
+  }
+  if (!matched) return {};
+  return {
+    bFileUrl: `${OEIS_ORIGIN}${path}`,
+    ...(bFileRange && { bFileRange }),
+  };
 }
 
 /** The non-retryable "format changed" failure, naming the fields that did not validate. */
@@ -215,7 +255,7 @@ export function normalizeRecord(body: Record<string, unknown>): SequenceRecord {
   const text = (values: string[] | undefined) => (values ?? []).map(stripNonWebHrefs);
   const author = raw.author && stripNonWebHrefs(raw.author).trim();
   const legacyIds = raw.id?.split(/\s+/).filter(Boolean) ?? [];
-  const bFileUrl = findBFileUrl(aNumber, links);
+  const bFile = findBFile(aNumber, links);
 
   return {
     aNumber,
@@ -233,7 +273,7 @@ export function normalizeRecord(body: Record<string, unknown>): SequenceRecord {
     ...(raw.created && { created: raw.created }),
     ...(raw.time && { modified: raw.time }),
     url: `${OEIS_ORIGIN}/${aNumber}`,
-    ...(bFileUrl && { bFileUrl }),
+    ...bFile,
     comments: text(raw.comment),
     formulas: text(raw.formula),
     examples: text(raw.example),

@@ -7,9 +7,10 @@
 
 import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { codeSpan, fence, inline } from '@/mcp-server/shared/markdown.js';
+import { bFileLine, codeSpan, fence, inline } from '@/mcp-server/shared/markdown.js';
 import {
   ANumberSchema,
+  BFileRangeSchema,
   blankAsUnset,
   MAX_START,
   PAGE_SIZE,
@@ -133,7 +134,7 @@ const RelatedSchema = z
     resolved: z
       .boolean()
       .describe(
-        'True when name and terms were fetched. False when OEIS returned no record for this A-number or the lookup could not be made (see notice); name, terms, offset, firstIndex, keywords, author, legacyIds, and modified are then absent.',
+        'True when name and terms were fetched. False when OEIS returned no record for this A-number or the lookup could not be made (see notice); name, terms, offset, firstIndex, keywords, author, legacyIds, modified, bFileUrl, and bFileRange are then absent.',
       ),
     name: z
       .string()
@@ -178,6 +179,15 @@ const RelatedSchema = z
         'When the entry was last edited, ISO 8601 with offset, e.g. "2026-09-23T16:08:09-04:00"; absent when not resolved, and when OEIS sends no readable edit time.',
       ),
     url: z.string().describe('Sequence page on oeis.org; cite it wherever the entry is reused.'),
+    bFileUrl: z
+      .string()
+      .optional()
+      .describe(
+        "URL of the entry's b-file of extended terms when linked; absent when not resolved or when the entry has no b-file link. oeis_get_terms reads it.",
+      ),
+    bFileRange: BFileRangeSchema.optional().describe(
+      "Contributor-labeled index range parsed from the entry's b-file link text (e.g. n = 0..2000), not a verified range; oeis_get_terms is authoritative for actual b-file coverage. Absent when not resolved or when the link text names no range.",
+    ),
     note: z
       .string()
       .optional()
@@ -236,7 +246,7 @@ export const oeisGetCrossRefs = tool('oeis_get_cross_refs', {
     {
       reason: 'sequence_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No OEIS entry exists for the requested A-number. Raised for direction outgoing only; direction incoming reports that no entry mentions it.',
+      when: 'No OEIS entry exists for the requested A-number.',
       recovery:
         'No OEIS entry has this A-number; find the right one with oeis_search_sequences or oeis_identify_sequence.',
     },
@@ -269,6 +279,8 @@ export const oeisGetCrossRefs = tool('oeis_get_cross_refs', {
     let related: z.infer<typeof RelatedSchema>[];
     let total: number | undefined;
     let lines: string[] | undefined;
+    const startedAt = Date.now();
+    const remainingMs = () => Math.max(0, DEFAULT_DEADLINE_MS - (Date.now() - startedAt));
 
     if (direction === 'incoming') {
       const page = await service.search(
@@ -284,14 +296,19 @@ export const oeisGetCrossRefs = tool('oeis_get_cross_refs', {
           `Start ${input.start} is past the last of ${total} entries; this is the last page, from start ${start}.`,
         );
       }
-      if (page.status === 'none') notices.push('No other OEIS entry mentions this A-number.');
+      if (page.status === 'none') {
+        const record = await service.getRecord(aNumber, ctx, { deadlineMs: remainingMs() });
+        if (!record) {
+          throw ctx.fail('sequence_not_found', `OEIS has no entry ${aNumber}.`, { aNumber });
+        }
+        notices.push('No other OEIS entry mentions this A-number.');
+      }
       if (page.status === 'too_many') {
         notices.push(
           `OEIS reports too many entries mentioning ${aNumber} to list; narrow with oeis_search_sequences, e.g. "${aNumber} keyword:core".`,
         );
       }
     } else {
-      const startedAt = Date.now();
       const record = await service.getRecord(aNumber, ctx);
       if (!record) {
         throw ctx.fail('sequence_not_found', `OEIS has no entry ${aNumber}.`, { aNumber });
@@ -301,11 +318,7 @@ export const oeisGetCrossRefs = tool('oeis_get_cross_refs', {
       total = refs.length;
       const pageRefs = refs.slice(start, start + PAGE_SIZE);
       const resolution: NameResolution = pageRefs.length
-        ? await resolveNames(
-            pageRefs,
-            ctx,
-            Math.max(0, DEFAULT_DEADLINE_MS - (Date.now() - startedAt)),
-          )
+        ? await resolveNames(pageRefs, ctx, remainingMs())
         : { kind: 'resolved', rows: new Map() };
 
       related = pageRefs.map((ref) => {
@@ -394,6 +407,8 @@ export const oeisGetCrossRefs = tool('oeis_get_cross_refs', {
       if (row.legacyIds) out.push(`**Legacy IDs:** ${inline(row.legacyIds.join(', '))}`);
       if (row.modified !== undefined) out.push(`**Modified:** ${inline(row.modified)}`);
       out.push(`**URL:** ${row.url}`);
+      const bFile = bFileLine(row.bFileUrl, row.bFileRange);
+      if (bFile) out.push(bFile);
     });
     if (result.lines) {
       out.push('', '## Cross-reference lines');

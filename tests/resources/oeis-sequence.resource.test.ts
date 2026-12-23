@@ -181,6 +181,7 @@ describe('oeis://sequence/{aNumber}', () => {
         revision: 902,
         url: 'https://oeis.org/A000045',
         bFileUrl: 'https://oeis.org/A000045/b000045.txt',
+        bFileRange: { first: 0, last: 2000 },
       });
       expect(output).not.toHaveProperty('sections');
       expect(output).not.toHaveProperty('outlineNotice');
@@ -298,6 +299,7 @@ describe('oeis://sequence/{aNumber}', () => {
       expect(output).not.toHaveProperty('author');
       expect(output).not.toHaveProperty('legacyIds');
       expect(output).not.toHaveProperty('bFileUrl');
+      expect(output).not.toHaveProperty('bFileRange');
     });
 
     it('serves a repeated read from the cache', async () => {

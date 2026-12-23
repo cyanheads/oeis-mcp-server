@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest';
 import { normalizeRecord, toANumber } from '@/services/oeis/normalize-record.js';
 import { cpuMs } from '../../fixtures/cpu-time.js';
 import {
+  capturedBFileLinkCases,
   fibonacciRecordJson,
   minimalRecordJson,
   type RawRecord,
@@ -413,9 +414,9 @@ describe('normalizeRecord', () => {
       normalizeRecord(recordWith({ link: [link] }, base));
 
     it('is the absolute canonical URL when a link points at the entry b-file', () => {
-      expect(normalizeRecord(fibonacciRecordJson).bFileUrl).toBe(
-        'https://oeis.org/A000045/b000045.txt',
-      );
+      const record = normalizeRecord(fibonacciRecordJson);
+      expect(record.bFileUrl).toBe('https://oeis.org/A000045/b000045.txt');
+      expect(record.bFileRange).toEqual({ first: 0, last: 2000 });
     });
 
     it('accepts an absolute oeis.org or www.oeis.org href and normalizes it to https://oeis.org', () => {
@@ -445,6 +446,106 @@ describe('normalizeRecord', () => {
       );
       expect(record.aNumber).toBe('A1234567');
       expect(record.bFileUrl).toBe('https://oeis.org/A1234567/b1234567.txt');
+      expect(record).not.toHaveProperty('bFileRange');
+    });
+
+    it.each(capturedBFileLinkCases)(
+      'parses captured %s b-file link to its expected bFileRange',
+      (aNumber, line, expectedRange) => {
+        const record = normalizeRecord(
+          recordWith({ number: Number(aNumber.slice(1)), link: [line] }),
+        );
+        expect(record.bFileUrl).toBe(`https://oeis.org/${aNumber}/b${aNumber.slice(1)}.txt`);
+        expect(record.bFileRange).toEqual(expectedRange);
+      },
+    );
+
+    it('parses negative-to-negative ranges and HTML tags inside the b-file link text', () => {
+      expect(
+        withLink('<a href="/A000045/b000045.txt">Table of n, a(n) for n = -10..-1</a>').bFileRange,
+      ).toEqual({ first: -10, last: -1 });
+      expect(
+        withLink('<a href="/A000045/b000045.txt">Table of <i>n</i> = 0..1000</a>').bFileRange,
+      ).toEqual({ first: 0, last: 1000 });
+    });
+
+    it.each([
+      ['reversed bounds (first > last)', 'n = 100..50'],
+      ['bound past MAX_SAFE_INTEGER', 'n = 0..9007199254740992'],
+      ['comma-formatted upper bound', 'n = 0..10,000'],
+      ['exponentiated upper bound', 'Table of n, a(n) for n = 0..10^4'],
+      ['expression upper bound', 'Table of n, a(n) for n = 0..2^16-1'],
+      ['product upper bound', 'Table of n, a(n) for n = 0..2*10^4'],
+      ['scientific-notation upper bound', 'Table of n, a(n) for n = 0..1e4'],
+      ['underscore-grouped upper bound', 'Table of n, a(n) for n = 0..10_000'],
+      ['decimal upper bound', 'Table of n, a(n) for n = 0..10.5'],
+      ['sum upper bound', 'Table of n, a(n) for n = 0..100+50'],
+      ['flattened triangle row range (A084938)', 'Rows n = 0..100 of triangle, flattened'],
+      ['flattened triangle row range (A156722)', 'Rows n = 0..30 of the triangle, flattened'],
+      ['no range in text', 'The first 100000 terms'],
+    ])('omits bFileRange while keeping bFileUrl for %s', (_label, text) => {
+      const record = withLink(`<a href="/A000045/b000045.txt">${text}</a>`);
+      expect(record.bFileUrl).toBe('https://oeis.org/A000045/b000045.txt');
+      expect(record).not.toHaveProperty('bFileRange');
+    });
+
+    it('keeps a term-index range when a parenthetical row range follows it (A232633) or an author dash follows it', () => {
+      const withRows = withLink(
+        '<a href="/A000045/b000045.txt">Table of n, a(n) for n = 1..14000</a> (rows n = 1..300, flattened.)',
+      );
+      expect(withRows.bFileRange).toEqual({ first: 1, last: 14000 });
+
+      const withDashAuthor = withLink(
+        '<a href="/A000045/b000045.txt">Table of n, a(n) for n = 0..1000</a> - _N. J. A. Sloane_',
+      );
+      expect(withDashAuthor.bFileRange).toEqual({ first: 0, last: 1000 });
+
+      // A malformed primary range must not fall through to a later parenthetical sub-range.
+      const malformedPrimary = withLink(
+        '<a href="/A000045/b000045.txt">Table of n, a(n) for n = 0..10^4</a> (first terms for n = 0..100)',
+      );
+      expect(malformedPrimary.bFileUrl).toBe('https://oeis.org/A000045/b000045.txt');
+      expect(malformedPrimary).not.toHaveProperty('bFileRange');
+    });
+
+    it('never reads bFileRange from an unrelated link, another entry b-file, or a non-OEIS host', () => {
+      const record = normalizeRecord(
+        recordWith({
+          link: [
+            '<a href="https://example.org/table">Table for n = 0..100</a>',
+            '<a href="/A000046/b000046.txt">Table for n = 0..500</a>',
+            '<a href="https://example.org/A000045/b000045.txt">Table for n = 0..999</a>',
+            '<a href="javascript:/A000045/b000045.txt">Table for n = 0..888</a>',
+          ],
+        }),
+      );
+      expect(record).not.toHaveProperty('bFileUrl');
+      expect(record).not.toHaveProperty('bFileRange');
+
+      const withRangeLessOwn = normalizeRecord(
+        recordWith({
+          link: [
+            '<a href="https://example.org/table">Table for n = 0..100</a>',
+            '<a href="/A000045/b000045.txt">The first 2000 terms</a>',
+          ],
+        }),
+      );
+      expect(withRangeLessOwn.bFileUrl).toBe('https://oeis.org/A000045/b000045.txt');
+      expect(withRangeLessOwn).not.toHaveProperty('bFileRange');
+    });
+
+    it('takes the first valid range across multiple links pointing at the entry b-file', () => {
+      const firstValid = normalizeRecord(
+        recordWith({
+          link: [
+            '<a href="/A000045/b000045.txt">The first 2000 terms</a>',
+            '<a href="/A000045/b000045.txt">Table of n, F(n) for n = 0..2000</a>',
+            '<a href="/A000045/b000045.txt">Mirror for n = 0..5000</a>',
+          ],
+        }),
+      );
+      expect(firstValid.bFileUrl).toBe('https://oeis.org/A000045/b000045.txt');
+      expect(firstValid.bFileRange).toEqual({ first: 0, last: 2000 });
     });
   });
 
