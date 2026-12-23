@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.2.1](changelog/0.2.x/0.2.1.md) — 2026-12-23
+
+Add contributor-labeled b-file ranges to summary rows and records, coerce blank-wrapped string inputs, fix incoming cross-reference 404 checks and #n search notices, enable opt-in usage reporting, and adopt mcp-ts-core 0.13.27.
+
 ## [0.2.0](changelog/0.2.x/0.2.0.md) — 2026-11-11
 
 Read complete OEIS term slices across adjacent b-file parts and verify candidates with the OEIS guide.
