@@ -6,7 +6,7 @@
  * @module services/oeis/internal-format
  */
 
-import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { serviceUnavailable, validationError } from '@cyanheads/mcp-ts-core/errors';
 import {
   findBFile,
   isReservedEntry,
@@ -15,6 +15,38 @@ import {
   toLink,
 } from './normalize-record.js';
 import type { SearchPage, SearchStatus, SequenceSummary } from './types.js';
+
+/** Search prefixes OEIS recognizes (oeis.org/hints.html, verified 2026-09-29). */
+export const KNOWN_PREFIXES: ReadonlySet<string> = new Set([
+  'id',
+  'seq',
+  'signed',
+  'subseq',
+  'signedsubseq',
+  'name',
+  'offset',
+  'comment',
+  'ref',
+  'link',
+  'formula',
+  'example',
+  'maple',
+  'mathematica',
+  'program',
+  'xref',
+  'keyword',
+  'author',
+  'extension',
+]);
+
+/** Server-written classification for a single-line `Could not parse search query:` reply. */
+export type QueryIssue =
+  'empty_prefix' | 'invalid_sequence_search' | 'only_negative_terms' | 'unparseable_query';
+
+const QUERY_PARSE_ERROR_PREFIX = 'Could not parse search query:';
+const ONLY_NEGATIVE_TERMS_ERROR = 'search has only negative terms';
+const EMPTY_PREFIX_ERROR = /^"([A-Za-z]+):" must be followed immediately by search words$/;
+const INVALID_SEQ_SEARCH_PREFIX = 'invalid sequence search:';
 
 const SHOWING = /^Showing (\d+)-(\d+) of (\d+)$/;
 const NO_RESULTS = 'No results.';
@@ -143,10 +175,11 @@ function toSummary(aNumber: string, lines: RecordLines): SequenceSummary {
     formatChanged(`record ${aNumber} has no %O line`);
   }
   const author = lines.author && stripNonWebHrefs(lines.author).trim();
+  const terms = splitList(lines.data.join(','));
   return {
     aNumber,
     name: stripNonWebHrefs(lines.name),
-    terms: splitList(lines.data.join(',')),
+    terms,
     ...(lines.offset !== undefined && {
       offset: lines.offset,
       firstIndex: firstIndexOf(aNumber, lines.offset),
@@ -154,19 +187,69 @@ function toSummary(aNumber: string, lines: RecordLines): SequenceSummary {
     keywords,
     ...(author && { author }),
     ...readIdLine(lines.idLine),
-    ...findBFile(aNumber, lines.links.map(toLink)),
+    ...findBFile(aNumber, lines.links.map(toLink), terms.length),
     url: `https://oeis.org/${aNumber}`,
   };
 }
 
 /**
+ * Classifies OEIS's single-line `Could not parse search query:` plain-text reply into a
+ * non-retryable `ValidationError` carrying server-written text only (raw upstream suffixes, which
+ * can echo caller operands, are dropped). Multi-line bodies return untouched so `parseSearchText`
+ * treats them as retryable `upstream_unparseable`.
+ */
+function rejectQueryParseError(text: string): void {
+  if (!text.startsWith(QUERY_PARSE_ERROR_PREFIX)) return;
+  let end = text.length;
+  while (end > 0 && (text.charCodeAt(end - 1) === 10 || text.charCodeAt(end - 1) === 13)) {
+    end--;
+  }
+  const singleLine = text.slice(0, end);
+  if (singleLine.includes('\n') || singleLine.includes('\r')) return;
+
+  const suffix = singleLine.slice(QUERY_PARSE_ERROR_PREFIX.length).trim();
+  if (suffix === ONLY_NEGATIVE_TERMS_ERROR) {
+    throw validationError(
+      'OEIS could not parse the search query: the query contains only negative terms.',
+      { reason: 'query_rejected', retryable: false, queryIssue: 'only_negative_terms' },
+    );
+  }
+  const emptyPrefix = EMPTY_PREFIX_ERROR.exec(suffix)?.[1]?.toLowerCase();
+  if (emptyPrefix && KNOWN_PREFIXES.has(emptyPrefix)) {
+    throw validationError(
+      `OEIS could not parse the search query: prefix "${emptyPrefix}:" must be followed immediately by search words.`,
+      {
+        reason: 'query_rejected',
+        retryable: false,
+        queryIssue: 'empty_prefix',
+        prefix: emptyPrefix,
+      },
+    );
+  }
+  if (suffix.startsWith(INVALID_SEQ_SEARCH_PREFIX)) {
+    throw validationError(
+      'OEIS could not parse the search query: invalid sequence search syntax.',
+      { reason: 'query_rejected', retryable: false, queryIssue: 'invalid_sequence_search' },
+    );
+  }
+  throw validationError('OEIS could not parse the search query.', {
+    reason: 'query_rejected',
+    retryable: false,
+    queryIssue: 'unparseable_query',
+  });
+}
+
+/**
  * Parses one `/search?fmt=text` page.
  *
- * @throws {McpError} `ServiceUnavailable` with `reason: 'upstream_unparseable'` — retryable when
- *   the body has no `Search:` line (an HTML or empty page), non-retryable when the status line or a
- *   record is in a shape this parser does not know.
+ * @throws {McpError} `ValidationError` with `reason: 'query_rejected'` and `retryable: false` when
+ *   OEIS answers a single-line `Could not parse search query:` error; `ServiceUnavailable` with
+ *   `reason: 'upstream_unparseable'` — retryable when the body has no `Search:` line (an HTML,
+ *   empty, or multi-line body), non-retryable when the status line or a record is in a shape this
+ *   parser does not know.
  */
 export function parseSearchText(text: string): SearchPage {
+  rejectQueryParseError(text);
   const lines = text.split(/\r?\n/);
   const searchIndex = lines.findIndex((l) => l.startsWith('Search:'));
   if (searchIndex === -1) {

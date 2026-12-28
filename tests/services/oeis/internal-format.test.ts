@@ -5,15 +5,19 @@
  * @module tests/services/oeis/internal-format.test
  */
 
-import { McpError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { describe, expect, it } from 'vitest';
-import { parseSearchText } from '@/services/oeis/internal-format.js';
+import { summaryLines } from '@/mcp-server/shared/markdown.js';
+import { KNOWN_PREFIXES, parseSearchText } from '@/services/oeis/internal-format.js';
 import { normalizeRecord } from '@/services/oeis/normalize-record.js';
 import type { SequenceSummary } from '@/services/oeis/types.js';
 import { cpuMs } from '../../fixtures/cpu-time.js';
 import {
   capturedBFileLinkCases,
+  capturedBFileRangeCases,
+  capturedBFileRangeSearchRecords,
   capturedBFileSearchRecords,
+  capturedQueryParseErrors,
   capturedRecordJson,
   capturedSearchRecords,
   catalanSearchRecord,
@@ -626,6 +630,100 @@ describe('parseSearchText', () => {
       ]);
       expect(multi?.bFileUrl).toBe('https://oeis.org/A000045/b000045.txt');
       expect(multi?.bFileRange).toEqual({ first: 0, last: 2000 });
+
+      const keepRows = rowOf(
+        [
+          '%S A112309 1,2,1,2,1',
+          '%N A112309 Lazy Fibonacci',
+          '%H A112309 Rémy Sigrist, <a href="/A112309/b112309.txt">Table of n, a(n) for n = 1..8253</a> (rows for n = 1..985 flattened)',
+          '%K A112309 nonn,tabf',
+          '%O A112309 1,2',
+        ].join('\n'),
+      );
+      expect(keepRows?.bFileRange).toEqual({ first: 1, last: 8253 });
+
+      const emptyData = rowOf(
+        [
+          '%N A397217 allocated',
+          '%H A397217 <a href="/A397217/b397217.txt">Table of n, a(n) for n = 0..0</a>',
+          '%K A397217 allocated',
+        ].join('\n'),
+      );
+      expect(emptyData?.bFileRange).toEqual({ first: 0, last: 0 });
+    });
+
+    it('omits non-index and short bFileRange on captured fmt=text rows while keeping bFileUrl and rendering consistently', () => {
+      const rows = pageOf(
+        capturedBFileRangeSearchRecords.A213500,
+        capturedBFileRangeSearchRecords.A108625,
+        capturedBFileRangeSearchRecords.A186715,
+        capturedBFileRangeSearchRecords.A342587,
+        capturedBFileRangeSearchRecords.A112309,
+      ).rows;
+      expect(rows.map((r) => [r.aNumber, r.bFileUrl, r.bFileRange])).toEqual([
+        ['A213500', 'https://oeis.org/A213500/b213500.txt', undefined],
+        ['A108625', 'https://oeis.org/A108625/b108625.txt', undefined],
+        ['A186715', 'https://oeis.org/A186715/b186715.txt', undefined],
+        ['A342587', 'https://oeis.org/A342587/b342587.txt', undefined],
+        ['A112309', 'https://oeis.org/A112309/b112309.txt', { first: 1, last: 8253 }],
+      ]);
+      for (const omitted of rows.slice(0, 4)) {
+        expect(omitted).not.toHaveProperty('bFileRange');
+        expect(summaryLines(omitted)).toContain(`**b-file:** ${omitted.bFileUrl}`);
+      }
+      expect(summaryLines(rows[4]!)).toContain(
+        '**b-file:** https://oeis.org/A112309/b112309.txt (n = 1..8253)',
+      );
+    });
+
+    it.each(capturedBFileRangeCases)(
+      'evaluates captured %%H line for %s (%d terms) identically to normalizeRecord',
+      (aNumber, termCount, line, expectedRange) => {
+        const data = Array.from({ length: termCount }, (_, i) => String(i)).join(',');
+        const rec = [
+          `%S ${aNumber} ${data}`,
+          `%N ${aNumber} Name`,
+          `%H ${aNumber} ${line}`,
+          `%K ${aNumber} nonn`,
+          `%O ${aNumber} 0,1`,
+        ].join('\n');
+        const row = rowOf(rec);
+        expect(row?.bFileUrl).toBe(`https://oeis.org/${aNumber}/b${aNumber.slice(1)}.txt`);
+        if (expectedRange) {
+          expect(row?.bFileRange).toEqual(expectedRange);
+        } else {
+          expect(row).not.toHaveProperty('bFileRange');
+        }
+      },
+    );
+
+    it('enforces the data-line length boundary and wording exclusions on %H lines', () => {
+      const rowWithTerms = (count: number, label: string) =>
+        rowOf(
+          [
+            `%S A000045 ${Array.from({ length: count }, (_, i) => String(i)).join(',')}`,
+            '%N A000045 Name',
+            `%H A000045 <a href="/A000045/b000045.txt">${label}</a>`,
+            '%K A000045 nonn',
+            '%O A000045 0,1',
+          ].join('\n'),
+        );
+
+      expect(rowWithTerms(10, 'Table of n, a(n) for n = -10..-1')?.bFileRange).toEqual({
+        first: -10,
+        last: -1,
+      });
+      expect(rowWithTerms(11, 'Table of n, a(n) for n = -10..-1')).not.toHaveProperty('bFileRange');
+      expect(rowWithTerms(100, 'Table of n, a(n) for n = 1..99')).not.toHaveProperty('bFileRange');
+      expect(rowWithTerms(100, 'Table of n, a(n) for n = 1..100')?.bFileRange).toEqual({
+        first: 1,
+        last: 100,
+      });
+      expect(rowWithTerms(3, 'Rows for n = 0..100')).not.toHaveProperty('bFileRange');
+      expect(rowWithTerms(3, 'Antidiagonals n = 0..140, flattened')).not.toHaveProperty(
+        'bFileRange',
+      );
+      expect(rowWithTerms(3, 'Table of T(n,k) for n = 1..13')).not.toHaveProperty('bFileRange');
     });
 
     it('reads %I and %A lines of 5k, 20k, and 80k characters in time linear in their length', () => {
@@ -678,6 +776,86 @@ describe('parseSearchText', () => {
       expect(largest / smallest).toBeLessThan(SPAN * 2);
       expect(largest / REPEAT).toBeLessThan(100);
     });
+
+    it('scales %H bFileRange parsing linearly across a 64x size span on adversarial shapes', {
+      timeout: 0,
+    }, () => {
+      const bLink = (aNumber: string, body: string) =>
+        `%H ${aNumber} <a href="/${aNumber}/b${aNumber.slice(1)}.txt">${body}</a>`;
+      const shapes: readonly {
+        build: (aNumber: string, n: number) => string;
+        expected: { first: number; last: number } | undefined;
+      }[] = [
+        {
+          build: (a, n) => bLink(a, `${'rows '.repeat(Math.floor(n / 5))}n = 0..1000`),
+          expected: undefined,
+        },
+        {
+          build: (a, n) => bLink(a, `${'('.repeat(n)}T(n,k) for n = 0..1000`),
+          expected: undefined,
+        },
+        {
+          build: (a, n) => bLink(a, `${'antidiagonals '.repeat(Math.floor(n / 14))}x n = 0..1000`),
+          expected: { first: 0, last: 1000 },
+        },
+        {
+          build: (a, n) => bLink(a, `Rows${' '.repeat(n)}n = 0..1000`),
+          expected: undefined,
+        },
+        {
+          build: (a, n) => `${bLink(a, 'rows '.repeat(Math.floor(n / 5)))}\ny`,
+          expected: undefined,
+        },
+        {
+          build: (a, n) =>
+            `${bLink(a, 'Table of n, a(n) for n = 0..1000')}${'  \r\n'.repeat(Math.floor(n / 4))}`,
+          expected: { first: 0, last: 1000 },
+        },
+      ];
+
+      const sizes = [1_000, 8_000, 64_000];
+      const SPAN = 64;
+      const SAMPLES = 5;
+      const REPEAT = 5;
+      const pages = sizes.map((n) =>
+        searchPageText({
+          query: 'x',
+          status: `Showing 1-${shapes.length} of ${shapes.length}`,
+          records: shapes.map((shape, i) => {
+            const a = `A00000${i + 1}`;
+            return [`%S ${a} 1,2,3`, `%N ${a} Name`, shape.build(a, n), `%O ${a} 0,1`].join('\n');
+          }),
+        }),
+      );
+
+      for (const page of pages) {
+        const rows = parseSearchText(page).rows;
+        expect(rows).toHaveLength(shapes.length);
+        shapes.forEach(({ expected }, i) => {
+          const row = rows[i];
+          expect(row?.bFileUrl).toBe(`https://oeis.org/A00000${i + 1}/b00000${i + 1}.txt`);
+          if (expected) expect(row?.bFileRange).toEqual(expected);
+          else expect(row).not.toHaveProperty('bFileRange');
+        });
+      }
+
+      const spent = sizes.map((): number[] => []);
+      for (let sample = 0; sample < SAMPLES; sample++) {
+        pages.forEach((page, idx) => {
+          spent[idx]?.push(
+            cpuMs(() => {
+              for (let r = 0; r < REPEAT; r++) parseSearchText(page);
+            }),
+          );
+        });
+      }
+
+      const fastest = spent.map((s) => Math.min(...s));
+      const smallest = fastest[0] ?? Number.NaN;
+      const largest = fastest.at(-1) ?? Number.NaN;
+      expect(largest / Math.max(smallest, 0.05)).toBeLessThan(SPAN * 4);
+      expect(largest / REPEAT).toBeLessThan(150);
+    });
   });
 
   describe('status lines', () => {
@@ -715,6 +893,233 @@ describe('parseSearchText', () => {
       const error = parseError('');
       expect(error.data).toMatchObject({ reason: 'upstream_unparseable' });
       expect(error.data).not.toMatchObject({ retryable: false });
+    });
+
+    it('a multi-line body starting with Could not parse search query: stays retryable upstream_unparseable', () => {
+      for (const body of [
+        'Could not parse search query: search has only negative terms\nsecond line\n',
+        'Could not parse search query: search has only negative terms\rsecond line',
+        'Could not parse search query: search has only negative terms\n ',
+      ]) {
+        const error = parseError(body);
+        expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+        expect(error.data).toMatchObject({ reason: 'upstream_unparseable' });
+        expect(error.data).not.toMatchObject({ retryable: false });
+      }
+    });
+
+    it('classifies single-line "only negative terms" parse errors as non-retryable query_rejected', () => {
+      for (const body of [
+        capturedQueryParseErrors.onlyNegativeTerms,
+        capturedQueryParseErrors.onlyNegativeTerms.replaceAll('\n', '\r\n'),
+        capturedQueryParseErrors.onlyNegativeTerms.trimEnd(),
+      ]) {
+        const error = parseError(body);
+        expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(error.data).toEqual({
+          reason: 'query_rejected',
+          retryable: false,
+          queryIssue: 'only_negative_terms',
+        });
+        expect(error.message).toContain('only negative terms');
+      }
+    });
+
+    it.each([
+      ['seq', capturedQueryParseErrors.emptyPrefixSeq],
+      ['keyword', capturedQueryParseErrors.emptyPrefixKeyword],
+      ['author', capturedQueryParseErrors.emptyPrefixAuthor],
+      [
+        'keyword',
+        'Could not parse search query: "KEYWORD:" must be followed immediately by search words\n',
+      ],
+    ])(
+      'classifies single-line empty known prefix %s as query_rejected with allowlisted prefix',
+      (prefix, body) => {
+        const error = parseError(body);
+        expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(error.data).toEqual({
+          reason: 'query_rejected',
+          retryable: false,
+          queryIssue: 'empty_prefix',
+          prefix,
+        });
+        expect(error.message).toContain(`"${prefix}:"`);
+      },
+    );
+
+    it('classifies single-line invalid sequence search without echoing the upstream operand', () => {
+      for (const body of [
+        capturedQueryParseErrors.invalidSequenceSearch,
+        'Could not parse search query: invalid sequence search: <script>secret_operand</script>\n',
+        'Could not parse search query: invalid sequence search:\n',
+      ]) {
+        const error = parseError(body);
+        expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(error.data).toEqual({
+          reason: 'query_rejected',
+          retryable: false,
+          queryIssue: 'invalid_sequence_search',
+        });
+        expect(error.message).toContain('invalid sequence');
+        expect(error.message).not.toContain('secret_operand');
+        expect(error.message).not.toContain('_');
+        expect(JSON.stringify(error.data)).not.toContain('secret_operand');
+        expect(JSON.stringify(error.data)).not.toContain('invalid sequence search:');
+      }
+    });
+
+    it('falls back to unparseable_query for unknown prefixes and arbitrary single-line parse errors without echoing raw text', () => {
+      for (const [body, leaked] of [
+        [
+          'Could not parse search query: "evil:" must be followed immediately by search words\n',
+          'evil',
+        ],
+        ['Could not parse search query: unexpected upstream token XYZ123\n', 'XYZ123'],
+        ['Could not parse search query:\n', ''],
+      ] as const) {
+        const error = parseError(body);
+        expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(error.data).toEqual({
+          reason: 'query_rejected',
+          retryable: false,
+          queryIssue: 'unparseable_query',
+        });
+        expect(error.data).not.toHaveProperty('prefix');
+        if (leaked) {
+          expect(error.message).not.toContain(leaked);
+          expect(JSON.stringify(error.data)).not.toContain(leaked);
+        }
+      }
+    });
+
+    it('exports the canonical 19 KNOWN_PREFIXES set', () => {
+      expect([...KNOWN_PREFIXES].sort()).toEqual(
+        [
+          'author',
+          'comment',
+          'example',
+          'extension',
+          'formula',
+          'id',
+          'keyword',
+          'link',
+          'maple',
+          'mathematica',
+          'name',
+          'offset',
+          'program',
+          'ref',
+          'seq',
+          'signed',
+          'signedsubseq',
+          'subseq',
+          'xref',
+        ].sort(),
+      );
+    });
+
+    it('classifies Could not parse search query: shapes in linear time across a 64x size span', {
+      timeout: 0,
+    }, () => {
+      const shapes: readonly {
+        build: (n: number) => string;
+        expectedReason: 'query_rejected' | 'upstream_unparseable';
+        expectedIssue?: string;
+      }[] = [
+        {
+          build: (n) => `Could not parse search query: ${'…'.repeat(n)}\ny`,
+          expectedReason: 'upstream_unparseable',
+        },
+        {
+          build: (n) => `Could not parse search query: x${'  \r\n'.repeat(Math.floor(n / 4))}`,
+          expectedReason: 'upstream_unparseable',
+        },
+        {
+          build: (n) => `Could not parse search query: x${'\r\n'.repeat(Math.floor(n / 2))}`,
+          expectedReason: 'query_rejected',
+          expectedIssue: 'unparseable_query',
+        },
+        {
+          build: (n) =>
+            `Could not parse search query: "${'a'.repeat(n)}:" must be followed immediately by search words\n`,
+          expectedReason: 'query_rejected',
+          expectedIssue: 'unparseable_query',
+        },
+        {
+          build: (n) => `Could not parse search query: invalid sequence search: ${'_'.repeat(n)}\n`,
+          expectedReason: 'query_rejected',
+          expectedIssue: 'invalid_sequence_search',
+        },
+      ];
+
+      const sizes = [1_000, 8_000, 64_000];
+      const SPAN = 64;
+      const SAMPLES = 5;
+      const REPEAT = 5;
+      const inputs = sizes.map((n) => shapes.map((s) => s.build(n)));
+
+      for (const group of inputs) {
+        group.forEach((body, idx) => {
+          const err = parseError(body);
+          expect(err.data?.reason).toBe(shapes[idx]?.expectedReason);
+          if (shapes[idx]?.expectedIssue) {
+            expect(err.data?.queryIssue).toBe(shapes[idx]?.expectedIssue);
+          }
+        });
+      }
+
+      const spent = sizes.map((): number[] => []);
+      for (let sample = 0; sample < SAMPLES; sample++) {
+        inputs.forEach((group, idx) => {
+          spent[idx]?.push(
+            cpuMs(() => {
+              for (let r = 0; r < REPEAT; r++) {
+                for (const body of group) {
+                  try {
+                    parseSearchText(body);
+                  } catch {
+                    // Expected classification throw.
+                  }
+                }
+              }
+            }),
+          );
+        });
+      }
+
+      const fastest = spent.map((s) => Math.min(...s));
+      const smallest = fastest[0] ?? Number.NaN;
+      const largest = fastest.at(-1) ?? Number.NaN;
+      expect(largest / Math.max(smallest, 0.05)).toBeLessThan(SPAN * 4);
+      expect(largest / REPEAT).toBeLessThan(150);
+    });
+
+    it('parses valid -1,-2,-3,-4 and unknown: search pages normally', () => {
+      const negRun = parseSearchText(
+        searchPageText({
+          query: 'seq:-1,-2,-3,-4',
+          status: 'Showing 1-1 of 13921',
+          records: [fibonacciSearchRecord],
+        }),
+      );
+      expect(negRun).toMatchObject({
+        effectiveQuery: 'seq:-1,-2,-3,-4',
+        status: 'results',
+        total: 13921,
+      });
+      const unknownWord = parseSearchText(
+        searchPageText({
+          query: 'unknown',
+          status: 'Showing 1-1 of 856',
+          records: [fibonacciSearchRecord],
+        }),
+      );
+      expect(unknownWord).toMatchObject({
+        effectiveQuery: 'unknown',
+        status: 'results',
+        total: 856,
+      });
     });
 
     it('an unknown status line is non-retryable and stays out of the message', () => {

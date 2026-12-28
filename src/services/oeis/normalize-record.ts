@@ -35,8 +35,15 @@ const RawRecordSchema = z.object({
   created: z.string().optional(),
 });
 
-/** A `program` line that opens a new block: `(PARI) …`, `(Python) …`, `(SageMath)`. */
-const PROGRAM_TAG = /^\(([A-Z][A-Za-z0-9+#/._ -]{0,24})\)(\s|$)/;
+/**
+ * A `program` line that opens a new block: any capitalized tag or known lowercase tag
+ * (`nauty`, `bc`, `sh`, `plantri`, `clingo`, `zsh`) followed by whitespace or EOL (consuming at
+ * most one whitespace character so extra indentation stays in `code`), a known multi-char tag
+ * (`Magma`, `PARI`, `SageMath`, `GW-BASIC`, `ARIBAS`, `Maxima`, `Python`, `GAP`, `C#`, `Haskell`)
+ * followed by any character, or `(R)` followed by an R statement starter.
+ */
+const PROGRAM_TAG =
+  /^\((?:([A-Z][A-Za-z0-9+#/._ -]{0,24}|nauty|bc|sh|plantri|clingo|zsh)\)(?:\s|$)|(Magma|PARI|SageMath|GW-BASIC|ARIBAS|Maxima|Python|GAP|C#|Haskell)\)|(R)\)(?=[A-Za-z0-9_#[({'"]))/;
 /**
  * The double-quoted `href` of an anchor tag. The attribute scan stops at the next `<` or `>`, so
  * the scans of successive unclosed tags never overlap.
@@ -92,8 +99,9 @@ function toPrograms(maple: string[], mathematica: string[], program: string[]): 
   for (const line of program) {
     const tag = PROGRAM_TAG.exec(line);
     if (tag) {
+      const language = tag[1] ?? tag[2] ?? tag[3] ?? '';
       const rest = line.slice(tag[0].length);
-      tagged.push({ language: tag[1] ?? '', lines: rest ? [rest] : [] });
+      tagged.push({ language, lines: rest.trim() ? [rest] : [] });
       continue;
     }
     const current = tagged.at(-1);
@@ -152,17 +160,43 @@ function stripTags(text: string): string {
   return out + text.slice(from);
 }
 
+const WHITESPACE = /\s/;
 /**
  * Contributor-labeled index range inside an entry's own b-file link text, e.g. `n = 0..2000`,
- * `n=0..10152.`, or `n = -1..10000`. Skips flattened-triangle row ranges (`Rows n = 0..100 …`).
+ * `n=0..10152.`, or `n = -1..10000`.
  */
-const BFILE_RANGE = /(?<!\b[Rr]ows?\s+)\bn\s*=\s*(-?\d+)\s*\.\.\s*(-?\d+)/;
+const BFILE_RANGE = /\bn\s*=\s*(-?\d+)\s*\.\.\s*(-?\d+)/;
+/**
+ * Preceding tokens that identify a non-index range (rows, columns, diagonals, antidiagonals,
+ * triangles, layers — with optional `n`, numeric range, or `for` — or 2D `T(n,k)`/`A(n,k)` with
+ * optional `,` or `for`) rather than the b-file's linear term indices. Checked on whitespace-
+ * normalized trailing tokens before the range so matching stays linear.
+ */
+const BFILE_RANGE_NON_INDEX_PREFIX =
+  /(?:\b(?:rows?|columns?|(?:anti-?)?diagonals?|triangles?|layers?)(?: (?:n|-?\d{1,16}(?: ?\.\. ?| ?- ?| to )-?\d{1,16}))?(?: for)?|\b[TA]\( ?n ?, ?k ?\)(?:,(?: for)?| for)?)$/i;
 /**
  * Trailing syntax that turns an apparent integer upper bound into a formatted number or expression
  * (`10,000`, `10_000`, `10.5`, `1e4`, `10^4`, `2^16-1`, `2*10^4`, `100+50`, `100/2`), while
  * keeping sentence punctuation (`n=0..10152.`) and author dashes (`n = 0..1000 - Author`).
  */
 const BFILE_RANGE_TRAILING_MODIFIER = /^(?:\d|[.,_]\d|[eE][+-]?\d|\s*[\^*+/]|\s*-\s*\d)/;
+
+/**
+ * Reads at most `maxTokens` whitespace-separated tokens immediately preceding `end` in a single
+ * backward scan, collapsing any whitespace run to a single space.
+ */
+function trailingContext(text: string, end: number, maxTokens: number): string {
+  const tokens: string[] = [];
+  let i = end;
+  while (i > 0 && tokens.length < maxTokens) {
+    while (i > 0 && WHITESPACE.test(text[i - 1] ?? '')) i--;
+    if (i === 0) break;
+    const tokenEnd = i;
+    while (i > 0 && !WHITESPACE.test(text[i - 1] ?? '')) i--;
+    tokens.push(text.slice(i, tokenEnd));
+  }
+  return tokens.reverse().join(' ');
+}
 
 /** Decodes one link line: its text with tags stripped, and the absolute web URL of each href. */
 export function toLink(line: string): SequenceLink {
@@ -174,24 +208,28 @@ export function toLink(line: string): SequenceLink {
   return { text: stripNonWebHrefs(decodeEntities(stripTags(line))).trim(), urls };
 }
 
-function parseBFileRange(text: string): BFileRange | undefined {
+function parseBFileRange(text: string, minTermCount = 0): BFileRange | undefined {
   const match = BFILE_RANGE.exec(text);
   if (!match) return;
+  if (BFILE_RANGE_NON_INDEX_PREFIX.test(trailingContext(text, match.index, 7))) return;
   if (BFILE_RANGE_TRAILING_MODIFIER.test(text.slice(match.index + match[0].length))) return;
   const first = Number(match[1]);
   const last = Number(match[2]);
   if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first > last) return;
+  if (minTermCount > 0 && last - first < minTermCount - 1) return;
   return { first, last };
 }
 
 /**
  * Finds the entry's own canonical b-file URL and contributor-labeled range from decoded link lines.
  * Only links pointing at `/A######/b######.txt` on `oeis.org` / `www.oeis.org` match; when several
- * lines do, the first yielding a valid `n = first..last` range supplies `bFileRange`.
+ * lines do, the first yielding a valid `n = first..last` range supplies `bFileRange`. Ranges
+ * shorter than `minTermCount` (the entry's data-line term count) are omitted.
  */
 export function findBFile(
   aNumber: string,
   links: readonly SequenceLink[],
+  minTermCount = 0,
 ): { bFileRange?: BFileRange; bFileUrl?: string } {
   const path = `/${aNumber}/b${aNumber.slice(1)}.txt`;
   let matched = false;
@@ -203,7 +241,7 @@ export function findBFile(
     });
     if (!isOwnBFile) continue;
     matched = true;
-    bFileRange ??= parseBFileRange(link.text);
+    bFileRange ??= parseBFileRange(link.text, minTermCount);
     if (bFileRange) break;
   }
   if (!matched) return {};
@@ -251,16 +289,17 @@ export function normalizeRecord(body: Record<string, unknown>): SequenceRecord {
   const aNumber = toANumber(raw.number);
   const keywords = splitList(raw.keyword);
   if (raw.offset === undefined && !isReservedEntry(keywords)) unrecognizedRecord(['offset']);
+  const terms = splitList(raw.data);
   const links = (raw.link ?? []).map(toLink);
   const text = (values: string[] | undefined) => (values ?? []).map(stripNonWebHrefs);
   const author = raw.author && stripNonWebHrefs(raw.author).trim();
   const legacyIds = raw.id?.split(/\s+/).filter(Boolean) ?? [];
-  const bFile = findBFile(aNumber, links);
+  const bFile = findBFile(aNumber, links, terms.length);
 
   return {
     aNumber,
     name: stripNonWebHrefs(raw.name),
-    terms: splitList(raw.data),
+    terms,
     ...(raw.offset !== undefined && {
       offset: raw.offset,
       firstIndex: firstIndexOf(aNumber, raw.offset),

@@ -7,10 +7,17 @@
 
 import { McpError } from '@cyanheads/mcp-ts-core/errors';
 import { describe, expect, it } from 'vitest';
+import { bFileLine } from '@/mcp-server/shared/markdown.js';
+import {
+  buildSequenceOutput,
+  oeisGetSequence,
+} from '@/mcp-server/tools/definitions/oeis-get-sequence.tool.js';
 import { normalizeRecord, toANumber } from '@/services/oeis/normalize-record.js';
 import { cpuMs } from '../../fixtures/cpu-time.js';
 import {
   capturedBFileLinkCases,
+  capturedBFileRangeCases,
+  capturedProgramSections,
   fibonacciRecordJson,
   minimalRecordJson,
   type RawRecord,
@@ -259,17 +266,33 @@ describe('normalizeRecord', () => {
       expect(record.programs).toEqual([{ language: 'SageMath', code: '' }]);
     });
 
+    it('does not emit a spurious leading whitespace line when a tag-only line has 2+ trailing spaces', () => {
+      const record = normalizeRecord(
+        recordWith({
+          maple: undefined,
+          mathematica: undefined,
+          program: ['(Python)  ', 'def a(n):', '    return n'],
+        }),
+      );
+      expect(record.programs).toEqual([{ language: 'Python', code: 'def a(n):\n    return n' }]);
+    });
+
     it('does not read a parenthesis that is not a language tag as one', () => {
       const record = normalizeRecord(
         recordWith({
           maple: undefined,
           mathematica: undefined,
-          program: ['(PARI) f(n) = 1', '(1+x)^2 is the generating polynomial', '(Python)x = 1'],
+          program: [
+            '(PARI) f(n) = 1',
+            '(1+x)^2 is the generating polynomial',
+            '(Foo)x = 1',
+            '(A)x = 1',
+          ],
         }),
       );
       expect(record.programs).toHaveLength(1);
       expect(record.programs[0]?.code).toBe(
-        'f(n) = 1\n(1+x)^2 is the generating polynomial\n(Python)x = 1',
+        'f(n) = 1\n(1+x)^2 is the generating polynomial\n(Foo)x = 1\n(A)x = 1',
       );
     });
 
@@ -284,9 +307,293 @@ describe('normalizeRecord', () => {
       expect(record.programs.map((p) => p.language)).toEqual(['Python 3', 'C++', 'F#']);
     });
 
+    it('preserves indentation after a single separator space, strips a tab separator, and keeps non-tag parenthesized code inside its block', () => {
+      const nonTags = [
+        '(2*n)!*polcoeff(1/(1-x), n)',
+        '(n-k)!',
+        "(require 'factor)",
+        '(define (p n) 1)',
+        '(1 to 100).map(_ + 1)',
+        '(0..n).each { |k| puts k }',
+        '(s)',
+        '(lo + hi) / 2.',
+        '(A : x in S)',
+        '(R)*2',
+        '(R)^2',
+        '(R)+1',
+        '(R)-1',
+        '(R)/2',
+        '(R),',
+        '(R);',
+        '(R))',
+        '(R)]',
+        '(R)=1',
+        '(R).foo',
+        '(bc)*2',
+        '(Foo)x = 1',
+      ];
+      const record = normalizeRecord(
+        recordWith({
+          maple: undefined,
+          mathematica: undefined,
+          program: ['(PARI)   indented', ...nonTags, '(PARI)\ta(n) = n', '(PARI) '],
+        }),
+      );
+      expect(record.programs).toEqual([
+        { language: 'PARI', code: ['  indented', ...nonTags].join('\n') },
+        { language: 'PARI', code: 'a(n) = n' },
+        { language: 'PARI', code: '' },
+      ]);
+    });
+
     it('yields no program blocks when all three fields are empty', () => {
       const record = normalizeRecord(recordWith({ maple: [], mathematica: [], program: [] }));
       expect(record.programs).toEqual([]);
+    });
+
+    it('opens blocks on live-captured no-space and lowercase program tags and renders headings with codeSpan', () => {
+      const a035328 = normalizeRecord(
+        recordWith({
+          number: 35328,
+          maple: undefined,
+          mathematica: [...capturedProgramSections.A035328.mathematica],
+          program: [...capturedProgramSections.A035328.program],
+        }),
+      );
+      expect(a035328.programs).toEqual([
+        {
+          language: 'Mathematica',
+          code: 'Table[n(2n-1)(2n+1),{n,0,40}] (* _Harvey P. Dale_, Jan 11 2014 *)',
+        },
+        {
+          language: 'Magma',
+          code: '[n*(2*n-1)*(2*n+1): n in [0..40]]; // _Vincenzo Librandi_, Jun 07 2011',
+        },
+        {
+          language: 'PARI',
+          code: 'vector(100,n,(n-1)*(2*n-1)*(2*n-3)) \\\\ _Derek Orr_, Jan 29 2015',
+        },
+      ]);
+
+      const a091690 = normalizeRecord(
+        recordWith({
+          number: 91690,
+          maple: undefined,
+          mathematica: undefined,
+          program: [...capturedProgramSections.A091690.program],
+        }),
+      );
+      expect(a091690.programs.map((p) => p.language)).toEqual(['PARI', 'PARI', 'sh']);
+      expect(a091690.programs[2]?.code).toMatch(/^i=2; c=1; while \[ \$i -le 20000 \];/);
+
+      const a195825 = normalizeRecord(
+        recordWith({
+          number: 195825,
+          maple: undefined,
+          mathematica: undefined,
+          program: [...capturedProgramSections.A195825.program],
+        }),
+      );
+      expect(a195825.programs).toHaveLength(1);
+      expect(a195825.programs[0]?.language).toBe('GW-BASIC');
+      expect(a195825.programs[0]?.code.split('\n')[0]).toBe(
+        "' A program (with two A-numbers) for the table of example section.",
+      );
+      expect(a195825.programs[0]?.code.split('\n')).toHaveLength(18);
+
+      const a104521 = normalizeRecord(
+        recordWith({
+          number: 104521,
+          maple: undefined,
+          mathematica: undefined,
+          program: [...capturedProgramSections.A104521.program],
+        }),
+      );
+      expect(a104521.programs).toEqual([
+        {
+          language: 'zsh',
+          code: capturedProgramSections.A104521.program.slice(1).join('\n'),
+        },
+      ]);
+
+      const a119611 = normalizeRecord(
+        recordWith({
+          number: 119611,
+          maple: undefined,
+          mathematica: undefined,
+          program: [...capturedProgramSections.A119611.program],
+        }),
+      );
+      expect(a119611.programs).toEqual([
+        { language: 'GAP', code: '# See the Code Golf Stack Exchange link.' },
+        { language: 'bc', code: '/* See the Code Golf Stack Exchange link. */' },
+        { language: 'C', code: '// See the Code Golf Stack Exchange link.' },
+      ]);
+
+      const a003094 = normalizeRecord(
+        recordWith({
+          number: 3094,
+          maple: undefined,
+          mathematica: undefined,
+          program: [...capturedProgramSections.A003094.program],
+        }),
+      );
+      expect(a003094.programs[0]?.language).toBe('nauty');
+
+      const a187927 = normalizeRecord(
+        recordWith({
+          number: 187927,
+          maple: undefined,
+          mathematica: undefined,
+          program: [...capturedProgramSections.A187927.program],
+        }),
+      );
+      expect(a187927.programs[0]?.language).toBe('plantri');
+
+      const a390670 = normalizeRecord(
+        recordWith({
+          number: 390670,
+          maple: undefined,
+          mathematica: undefined,
+          program: [...capturedProgramSections.A390670.program],
+        }),
+      );
+      expect(a390670.programs).toEqual([
+        { language: 'Python', code: '# see links' },
+        { language: 'clingo', code: '% see links' },
+      ]);
+
+      const formatted = oeisGetSequence.format!(buildSequenceOutput(a195825, { outline: false }))
+        .map((b) => ('text' in b ? b.text : ''))
+        .join('\n');
+      expect(formatted).toContain('### `GW-BASIC`');
+      expect(formatted).toContain(
+        "' A program (with two A-numbers) for the table of example section.",
+      );
+    });
+
+    it('opens all ten multi-char no-space tags in no-space, spaced, indented, and EOL forms without losing characters', () => {
+      const cases: readonly [string, string][] = [
+        ['Magma', '[n: n in [1..10]];'],
+        ['PARI', '\\\\ comment'],
+        ['SageMath', '[n for n in range(5)]'],
+        ['GW-BASIC', "' comment"],
+        ['ARIBAS', '(* comment *)'],
+        ['Maxima', 'makelist(n,n,1,5);'],
+        ['Python', 'x = 1'],
+        ['GAP', 'List([1..5], n->n);'],
+        ['C#', '// comment'],
+        ['Haskell', '-- comment'],
+      ];
+      for (const [lang, body] of cases) {
+        const record = normalizeRecord(
+          recordWith({
+            maple: undefined,
+            mathematica: undefined,
+            program: [`(${lang})${body}`, `(${lang}) ${body}`, `(${lang})   ${body}`, `(${lang})`],
+          }),
+        );
+        expect(record.programs).toEqual([
+          { language: lang, code: body },
+          { language: lang, code: body },
+          { language: lang, code: `  ${body}` },
+          { language: lang, code: '' },
+        ]);
+      }
+
+      const csharpRecord = normalizeRecord(
+        recordWith({
+          maple: undefined,
+          mathematica: undefined,
+          program: ['(C#)// comment', '(sh) echo 1'],
+        }),
+      );
+      const rendered = oeisGetSequence.format!(
+        buildSequenceOutput(csharpRecord, { outline: false }),
+      )
+        .map((b) => ('text' in b ? b.text : ''))
+        .join('\n');
+      expect(rendered).toContain('### `C#`');
+      expect(rendered).toContain('### `sh`');
+    });
+
+    it('opens (R) on whitespace, EOL, and statement starters while rejecting continuation punctuation', () => {
+      const starters = [
+        'a<-1:10',
+        'Z <- 1',
+        '1:100',
+        '_x',
+        '# comment',
+        '[1]',
+        '(1+2)',
+        '{ x <- 1 }',
+        "'str'",
+        '"str"',
+      ];
+      const record = normalizeRecord(
+        recordWith({
+          maple: undefined,
+          mathematica: undefined,
+          program: ['(R) 1:10', '(R)   indented', '(R)', ...starters.map((s) => `(R)${s}`)],
+        }),
+      );
+      expect(record.programs).toEqual([
+        { language: 'R', code: '1:10' },
+        { language: 'R', code: '  indented' },
+        { language: 'R', code: '' },
+        ...starters.map((code) => ({ language: 'R', code })),
+      ]);
+
+      const continuations = [
+        '(R)*2',
+        '(R)^2',
+        '(R)+1',
+        '(R)-1',
+        '(R)/2',
+        '(R),',
+        '(R);',
+        '(R))',
+        '(R)]',
+        '(R)=1',
+        '(R).foo',
+      ];
+      const kept = normalizeRecord(
+        recordWith({
+          maple: undefined,
+          mathematica: undefined,
+          program: ['(PARI) x = 1', ...continuations],
+        }),
+      );
+      expect(kept.programs).toEqual([
+        { language: 'PARI', code: ['x = 1', ...continuations].join('\n') },
+      ]);
+    });
+
+    it('opens all six lowercase tags only on whitespace or EOL and rejects no-space forms', () => {
+      const lowerTags = ['nauty', 'bc', 'sh', 'plantri', 'clingo', 'zsh'] as const;
+      for (const lang of lowerTags) {
+        const record = normalizeRecord(
+          recordWith({
+            maple: undefined,
+            mathematica: undefined,
+            program: [
+              `(${lang}) cmd`,
+              `(${lang})   indented`,
+              `(${lang})\ttabbed`,
+              `(${lang})`,
+              `(${lang})x`,
+              `(${lang})*2`,
+              `(${lang}).foo`,
+            ],
+          }),
+        );
+        expect(record.programs).toEqual([
+          { language: lang, code: 'cmd' },
+          { language: lang, code: '  indented' },
+          { language: lang, code: 'tabbed' },
+          { language: lang, code: `(${lang})x\n(${lang})*2\n(${lang}).foo` },
+        ]);
+      }
     });
   });
 
@@ -462,7 +769,12 @@ describe('normalizeRecord', () => {
 
     it('parses negative-to-negative ranges and HTML tags inside the b-file link text', () => {
       expect(
-        withLink('<a href="/A000045/b000045.txt">Table of n, a(n) for n = -10..-1</a>').bFileRange,
+        normalizeRecord(
+          recordWith({
+            data: '0,1,1,2,3,5,8,13,21,34',
+            link: ['<a href="/A000045/b000045.txt">Table of n, a(n) for n = -10..-1</a>'],
+          }),
+        ).bFileRange,
       ).toEqual({ first: -10, last: -1 });
       expect(
         withLink('<a href="/A000045/b000045.txt">Table of <i>n</i> = 0..1000</a>').bFileRange,
@@ -547,6 +859,151 @@ describe('normalizeRecord', () => {
       expect(firstValid.bFileUrl).toBe('https://oeis.org/A000045/b000045.txt');
       expect(firstValid.bFileRange).toEqual({ first: 0, last: 2000 });
     });
+
+    it('keeps valid bFileRange values at boundary lengths, empty data, max safe bounds, and words merely ending in excluded nouns', () => {
+      const zeroTerm = normalizeRecord(
+        recordWith({
+          data: '',
+          link: ['<a href="/A000045/b000045.txt">Table of n, a(n) for n = 0..0</a>'],
+        }),
+      );
+      expect(zeroTerm.bFileRange).toEqual({ first: 0, last: 0 });
+
+      const oneTermExact = normalizeRecord(
+        recordWith({
+          data: '1',
+          link: ['<a href="/A000045/b000045.txt">Table of n, a(n) for n = 5..5</a>'],
+        }),
+      );
+      expect(oneTermExact.bFileRange).toEqual({ first: 5, last: 5 });
+
+      const maxSafe = normalizeRecord(
+        recordWith({
+          data: '1,2,3',
+          link: ['<a href="/A000045/b000045.txt">Table of n, a(n) for n = 0..9007199254740991</a>'],
+        }),
+      );
+      expect(maxSafe.bFileRange).toEqual({ first: 0, last: Number.MAX_SAFE_INTEGER });
+
+      for (const label of [
+        'Table of n, a(n) for n = 1..8253 (rows for n = 1..985 flattened)',
+        'Table of n, a(n) for n = 1..10011 (T(n,k) for n+k <= 142).',
+        'First 100 rows, n = 0..5050',
+        'Count of arrows n = 0..100',
+        'Number of players n = 0..100',
+        'Table of n, T(n) for n = 0..100',
+      ]) {
+        expect(withLink(`<a href="/A000045/b000045.txt">${label}</a>`).bFileRange).toBeDefined();
+      }
+    });
+
+    it.each(capturedBFileRangeCases)(
+      'evaluates captured %s (%d terms) to its expected bFileRange and renders both surfaces consistently',
+      (aNumber, termCount, line, expectedRange) => {
+        const data = Array.from({ length: termCount }, (_, i) => String(i)).join(',');
+        const record = normalizeRecord(
+          recordWith({ number: Number(aNumber.slice(1)), data, link: [line] }),
+        );
+        const expectedUrl = `https://oeis.org/${aNumber}/b${aNumber.slice(1)}.txt`;
+        expect(record.bFileUrl).toBe(expectedUrl);
+        if (expectedRange) {
+          expect(record.bFileRange).toEqual(expectedRange);
+          expect(bFileLine(record.bFileUrl, record.bFileRange)).toBe(
+            `**b-file:** ${expectedUrl} (n = ${expectedRange.first}..${expectedRange.last})`,
+          );
+        } else {
+          expect(record).not.toHaveProperty('bFileRange');
+          expect(bFileLine(record.bFileUrl, record.bFileRange)).toBe(`**b-file:** ${expectedUrl}`);
+        }
+        const rendered = oeisGetSequence.format!(buildSequenceOutput(record, { outline: false }))
+          .map((b) => ('text' in b ? b.text : ''))
+          .join('\n');
+        expect(rendered).toContain(bFileLine(record.bFileUrl, record.bFileRange)!);
+      },
+    );
+
+    it.each([
+      ['Antidiagonals n =', 'Antidiagonals n = 0..140, flattened'],
+      ['Antidiagonals for n =', 'Antidiagonals for n = 0..200, flattened'],
+      ['Antidiagonal n for n =', 'Antidiagonal n for n = 0..200'],
+      ['Anti-diagonals n =', 'Anti-diagonals n = 0..140, flattened'],
+      ['lowercase antidiagonals for', 'antidiagonals for n = 0..140'],
+      ['Diagonals n =', 'Diagonals n = 0..200, flattened'],
+      ['Diagonals for n =', 'Diagonals for n = 0..200'],
+      ['Diagonal n for n =', 'Diagonal n for n = 0..200'],
+      ['Rows for n =', 'Rows for n = 0..100'],
+      ['Row n for n =', 'Row n for n = 0..100.'],
+      ['Rows range for n =', 'Rows 1..36 for n = 1..100 and k = 1..n flattened'],
+      ['Rows dash-range for n =', 'Rows 0-50 for n = 0..100'],
+      ['Rows with HTML tag', 'Row <i>n</i> for <i>n</i> = 0..100'],
+      ['Rows with CRLF whitespace', 'Rows\r\nfor\r\nn = 0..100'],
+      ['Columns n =', 'Columns n = 0..500, flattened'],
+      ['Columns for n =', 'Columns for n = 0..500'],
+      ['Column n for n =', 'Column n for n = 0..500'],
+      ['Triangles n =', 'Triangles n = 1..100, flattened'],
+      ['Triangles for n =', 'Triangles for n = 1..100'],
+      ['Triangle n for n =', 'Triangle n for n = 1..100'],
+      ['Layers n =', 'Layers n = 0..100, flattened'],
+      ['Layers for n =', 'Layers for n = 0..100'],
+      ['Layer n for n =', 'Layer n for n = 0..100'],
+      ['Table of T(n,k) for', 'Table of T(n,k) for n = 1..100'],
+      ['Table of T(n, k) for', 'Table of T(n, k) for n = 1..100'],
+      ['Table of T(n,k), n =', 'Table of T(n,k), n = 1..100'],
+      ['Table of T(n,k) n =', 'Table of T(n,k) n = 1..100'],
+      ['Table of A(n,k) for', 'Table of A(n,k) for n = 0..100'],
+      ['Table of A(n, k), for', 'Table of A(n, k), for n = 0..100'],
+      ['Table of a(n,k) for', 'Table of a(n,k) for n = 0..100'],
+    ])(
+      'omits bFileRange for non-index wording (%s) even when span >= terms.length',
+      (_label, text) => {
+        const record = withLink(`<a href="/A000045/b000045.txt">${text}</a>`);
+        expect(record.bFileUrl).toBe('https://oeis.org/A000045/b000045.txt');
+        expect(record).not.toHaveProperty('bFileRange');
+      },
+    );
+
+    it('omits bFileRange when last - first + 1 < terms.length and keeps exact equality boundaries', () => {
+      const withTerms = (count: number, range: string) =>
+        normalizeRecord(
+          recordWith({
+            data: Array.from({ length: count }, (_, i) => String(i)).join(','),
+            link: [`<a href="/A000045/b000045.txt">Table of n, a(n) for n = ${range}</a>`],
+          }),
+        );
+
+      expect(withTerms(10, '-10..-1').bFileRange).toEqual({ first: -10, last: -1 });
+      expect(withTerms(11, '-10..-1')).not.toHaveProperty('bFileRange');
+      expect(withTerms(20, '5..23')).not.toHaveProperty('bFileRange');
+      expect(withTerms(20, '5..24').bFileRange).toEqual({ first: 5, last: 24 });
+      expect(withTerms(100, '1..99')).not.toHaveProperty('bFileRange');
+      expect(withTerms(100, '1..100').bFileRange).toEqual({ first: 1, last: 100 });
+      expect(withTerms(2, '0..0')).not.toHaveProperty('bFileRange');
+      expect(withTerms(2, '0..1').bFileRange).toEqual({ first: 0, last: 1 });
+    });
+
+    it('does not fall through from a rejected primary range to a parenthetical range, but checks later own-b-file links', () => {
+      const wordingWithParen = withLink(
+        '<a href="/A000045/b000045.txt">Antidiagonals n = 0..140</a> (terms n = 0..10000)',
+      );
+      expect(wordingWithParen.bFileUrl).toBe('https://oeis.org/A000045/b000045.txt');
+      expect(wordingWithParen).not.toHaveProperty('bFileRange');
+
+      const shortWithParen = withLink(
+        '<a href="/A000045/b000045.txt">Table of n, a(n) for n = 0..5</a> (extra n = 0..10000)',
+      );
+      expect(shortWithParen.bFileUrl).toBe('https://oeis.org/A000045/b000045.txt');
+      expect(shortWithParen).not.toHaveProperty('bFileRange');
+
+      const secondLinkValid = normalizeRecord(
+        recordWith({
+          link: [
+            '<a href="/A000045/b000045.txt">Antidiagonals n = 0..140, flattened</a>',
+            '<a href="/A000045/b000045.txt">Table of n, a(n) for n = 0..10010</a>',
+          ],
+        }),
+      );
+      expect(secondLinkValid.bFileRange).toEqual({ first: 0, last: 10010 });
+    });
   });
 
   describe('hrefs in contributor text', () => {
@@ -611,9 +1068,263 @@ describe('normalizeRecord', () => {
       ['a whitespace run in a comment', { comment: [`${' '.repeat(MIB - 1)}x`] }],
       ['a run of "<" in a link line', { link: ['<'.repeat(MIB)] }],
       ['a run of "<a " in a link line', { link: ['<a '.repeat(MIB / 4)] }],
-    ])('normalizes 1 MiB of %s in linear time', (_shape, override) => {
+      [
+        'repeated non-index prefixes before a b-file range',
+        { link: [`<a href="/A000045/b000045.txt">${'rows '.repeat(MIB / 5)}n = 0..1000</a>`] },
+      ],
+      [
+        'long whitespace between an excluded prefix and a b-file range',
+        { link: [`<a href="/A000045/b000045.txt">Rows${' '.repeat(MIB)}n = 0..1000</a>`] },
+      ],
+      [
+        'a long unclosed program tag opener',
+        { program: [`(${'A'.repeat(MIB - 1)}`, `(R)${'*'.repeat(MIB - 3)}`] },
+      ],
+    ])('normalizes 1 MiB of %s in linear time', { timeout: 0 }, (_shape, override) => {
       const raw = recordWith(override);
       expect(cpuMs(() => normalizeRecord(raw))).toBeLessThan(1_000);
+    });
+
+    it('scales bFileRange prefix and range scanning linearly across a 64x size span on adversarial shapes', {
+      timeout: 0,
+    }, () => {
+      const bLink = (body: string) => `<a href="/A000045/b000045.txt">${body}</a>`;
+      const shapes: readonly {
+        build: (chars: number) => string;
+        expected: { first: number; last: number } | undefined;
+      }[] = [
+        // Repeated openers
+        {
+          build: (n) => bLink(`${'rows '.repeat(Math.floor(n / 5))}n = 0..1000`),
+          expected: undefined,
+        },
+        {
+          build: (n) => bLink(`${'Table of T(n,k) for '.repeat(Math.floor(n / 20))}n = 0..1000`),
+          expected: undefined,
+        },
+        {
+          build: (n) => bLink('n = 0.. '.repeat(Math.floor(n / 8))),
+          expected: undefined,
+        },
+        // Nested openers
+        {
+          build: (n) => bLink(`${'('.repeat(n)}T(n,k) for n = 0..1000`),
+          expected: undefined,
+        },
+        {
+          build: (n) => bLink(`${'T('.repeat(Math.floor(n / 2))}n,k) for n = 0..1000`),
+          expected: undefined,
+        },
+        // Overlapping prefixes
+        {
+          build: (n) => bLink(`${'Rows 1..2 for '.repeat(Math.floor(n / 14))}n = 0..1000`),
+          expected: undefined,
+        },
+        {
+          build: (n) => bLink(`${'antidiagonals '.repeat(Math.floor(n / 14))}x n = 0..1000`),
+          expected: { first: 0, last: 1000 },
+        },
+        {
+          build: (n) =>
+            bLink(
+              `rows ${'1'.repeat(Math.floor(n / 2))}-${'2'.repeat(Math.floor(n / 2))} x n = 0..1000`,
+            ),
+          expected: { first: 0, last: 1000 },
+        },
+        // Unclosed opener + long run
+        {
+          build: (n) => bLink(`Rows${' '.repeat(n)}n = 0..1000`),
+          expected: undefined,
+        },
+        {
+          build: (n) => bLink(`n = ${'0'.repeat(n)}x`),
+          expected: undefined,
+        },
+        {
+          build: (n) => bLink(`T(n,k${' '.repeat(n)}n = 0..1000`),
+          expected: { first: 0, last: 1000 },
+        },
+        // Both line-break shapes
+        {
+          build: (n) => bLink(`${'rows '.repeat(Math.floor(n / 5))}\ny`),
+          expected: undefined,
+        },
+        {
+          build: (n) => bLink(`Rows${'  \r\n'.repeat(Math.floor(n / 4))}n = 0..1000`),
+          expected: undefined,
+        },
+        {
+          build: (n) => bLink('  \r\n'.repeat(Math.floor(n / 4))),
+          expected: undefined,
+        },
+      ];
+
+      // Keep total per-string size below Bun's ~80k regex switch while spanning 64x.
+      const sizes = [1_000, 8_000, 64_000];
+      const SPAN = 64;
+      const SAMPLES = 5;
+      const REPEAT = 5;
+      const batches = sizes.map((n) =>
+        shapes.map(({ build, expected }) => ({
+          expected,
+          raw: recordWith({ link: [build(n)] }),
+        })),
+      );
+
+      for (const batch of batches) {
+        for (const { expected, raw } of batch) {
+          const record = normalizeRecord(raw);
+          expect(record.bFileUrl).toBe('https://oeis.org/A000045/b000045.txt');
+          if (expected) expect(record.bFileRange).toEqual(expected);
+          else expect(record).not.toHaveProperty('bFileRange');
+        }
+      }
+
+      const spent = sizes.map((): number[] => []);
+      for (let sample = 0; sample < SAMPLES; sample++) {
+        batches.forEach((batch, idx) => {
+          spent[idx]?.push(
+            cpuMs(() => {
+              for (let r = 0; r < REPEAT; r++) {
+                for (const { raw } of batch) normalizeRecord(raw);
+              }
+            }),
+          );
+        });
+      }
+
+      const fastest = spent.map((s) => Math.min(...s));
+      const smallest = fastest[0] ?? Number.NaN;
+      const largest = fastest.at(-1) ?? Number.NaN;
+      expect(largest / Math.max(smallest, 0.05)).toBeLessThan(SPAN * 4);
+      expect(largest / REPEAT).toBeLessThan(150);
+    });
+
+    it('scales program tag matching linearly across a 64x size span on adversarial shapes', {
+      timeout: 0,
+    }, () => {
+      const shapes: readonly {
+        build: (chars: number) => string[];
+        verify: (programs: ReturnType<typeof normalizeRecord>['programs'], chars: number) => void;
+      }[] = [
+        // Repeated openers (single line and multi-line)
+        {
+          build: (n) => ['(PARI)a'.repeat(Math.floor(n / 7))],
+          verify: (programs, n) => {
+            const count = Math.floor(n / 7);
+            expect(programs).toEqual([
+              { language: 'PARI', code: `a${'(PARI)a'.repeat(count - 1)}` },
+            ]);
+          },
+        },
+        {
+          build: (n) => Array.from({ length: Math.floor(n / 10) }, () => '(Magma)[1]'),
+          verify: (programs, n) => {
+            const count = Math.floor(n / 10);
+            expect(programs).toHaveLength(count);
+            expect(programs[0]).toEqual({ language: 'Magma', code: '[1]' });
+            expect(programs.at(-1)).toEqual({ language: 'Magma', code: '[1]' });
+          },
+        },
+        // Nested openers
+        {
+          build: (n) => [`${'('.repeat(n)}Magma)x`],
+          verify: (programs, n) => {
+            expect(programs).toEqual([{ code: `${'('.repeat(n)}Magma)x` }]);
+          },
+        },
+        {
+          build: (n) => [`${'(('.repeat(Math.floor(n / 2))}R)a`],
+          verify: (programs, n) => {
+            expect(programs).toEqual([{ code: `${'(('.repeat(Math.floor(n / 2))}R)a` }]);
+          },
+        },
+        // Overlapping prefixes
+        {
+          build: (n) => [`${'(Magma'.repeat(Math.floor(n / 6))})x`],
+          verify: (programs, n) => {
+            expect(programs).toEqual([{ code: `${'(Magma'.repeat(Math.floor(n / 6))})x` }]);
+          },
+        },
+        {
+          build: (n) => [`${'(GW-BASIC'.repeat(Math.floor(n / 9))})x`],
+          verify: (programs, n) => {
+            expect(programs).toEqual([{ code: `${'(GW-BASIC'.repeat(Math.floor(n / 9))})x` }]);
+          },
+        },
+        {
+          build: (n) => [`${'(plantri'.repeat(Math.floor(n / 8))}) `],
+          verify: (programs, n) => {
+            expect(programs).toEqual([{ code: `${'(plantri'.repeat(Math.floor(n / 8))}) ` }]);
+          },
+        },
+        // Unclosed opener + long run
+        {
+          build: (n) => [`(${'A'.repeat(n)}`],
+          verify: (programs, n) => {
+            expect(programs).toEqual([{ code: `(${'A'.repeat(n)}` }]);
+          },
+        },
+        {
+          build: (n) => [`(R)${'*'.repeat(n)}`],
+          verify: (programs, n) => {
+            expect(programs).toEqual([{ code: `(R)${'*'.repeat(n)}` }]);
+          },
+        },
+        // Both line-break shapes
+        {
+          build: (n) => [`${'(Magma) '.repeat(Math.floor(n / 8))}\ny`],
+          verify: (programs, n) => {
+            const count = Math.floor(n / 8);
+            expect(programs).toEqual([
+              { language: 'Magma', code: `${'(Magma) '.repeat(count - 1)}\ny` },
+            ]);
+          },
+        },
+        {
+          build: (n) => ['  \r\n'.repeat(Math.floor(n / 4))],
+          verify: (programs, n) => {
+            expect(programs).toEqual([{ code: '  \r\n'.repeat(Math.floor(n / 4)) }]);
+          },
+        },
+      ];
+
+      const sizes = [1_000, 8_000, 64_000];
+      const SPAN = 64;
+      const SAMPLES = 5;
+      const REPEAT = 5;
+      const batches = sizes.map((n) =>
+        shapes.map(({ build, verify }) => ({
+          n,
+          raw: recordWith({ maple: undefined, mathematica: undefined, program: build(n) }),
+          verify,
+        })),
+      );
+
+      for (const batch of batches) {
+        for (const { n, raw, verify } of batch) {
+          verify(normalizeRecord(raw).programs, n);
+        }
+      }
+
+      const spent = sizes.map((): number[] => []);
+      for (let sample = 0; sample < SAMPLES; sample++) {
+        batches.forEach((batch, idx) => {
+          spent[idx]?.push(
+            cpuMs(() => {
+              for (let r = 0; r < REPEAT; r++) {
+                for (const { raw } of batch) normalizeRecord(raw);
+              }
+            }),
+          );
+        });
+      }
+
+      const fastest = spent.map((s) => Math.min(...s));
+      const smallest = fastest[0] ?? Number.NaN;
+      const largest = fastest.at(-1) ?? Number.NaN;
+      expect(largest / Math.max(smallest, 0.05)).toBeLessThan(SPAN * 4);
+      expect(largest / REPEAT).toBeLessThan(150);
     });
   });
 });

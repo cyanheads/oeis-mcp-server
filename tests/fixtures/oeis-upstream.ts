@@ -493,6 +493,247 @@ export const capturedBFileLinkCases: readonly [
 ];
 
 /**
+ * Captured `%H` / `link` b-file lines with each entry's live data-line term count (2026-12-28):
+ * non-index range labels (rows, columns, antidiagonals, triangles, layers, `T(n,k)`), ranges
+ * shorter than the data line, and valid linear-index ranges that also mention rows or `T(n,k)`.
+ */
+export const capturedBFileRangeCases: readonly [
+  aNumber: string,
+  termCount: number,
+  line: string,
+  expectedRange: { first: number; last: number } | undefined,
+][] = [
+  [
+    'A108625',
+    66,
+    'Alois P. Heinz, <a href="/A108625/b108625.txt">Antidiagonals n = 0..140, flattened</a>',
+    undefined,
+  ],
+  [
+    'A213500',
+    63,
+    'Clark Kimberling, <a href="/A213500/b213500.txt">Antidiagonals n = 1..60, flattened</a>',
+    undefined,
+  ],
+  [
+    'A303696',
+    78,
+    'Alois P. Heinz, <a href="/A303696/b303696.txt">Antidiagonals for n = 0..200, flattened</a>',
+    undefined,
+  ],
+  ['A194356', 47, 'T. D. Noe, <a href="/A194356/b194356.txt">Rows for n = 0..100</a>', undefined],
+  [
+    'A104219',
+    59,
+    'Peter Luschny, <a href="/A104219/b104219.txt">Row n for n = 0..44</a>.',
+    undefined,
+  ],
+  [
+    'A225542',
+    68,
+    'Christopher Hunt Gribble, <a href="/A225542/b225542.txt">Rows 1..36 for n = 1..8 and k = 1..n flattened</a>',
+    undefined,
+  ],
+  [
+    'A008951',
+    68,
+    'Alois P. Heinz, <a href="/A008951/b008951.txt">Columns n = 0..500, flattened</a>',
+    undefined,
+  ],
+  [
+    'A253938',
+    84,
+    'Alois P. Heinz, <a href="/A253938/b253938.txt">Triangles n = 1..40, flattened</a>',
+    undefined,
+  ],
+  [
+    'A291203',
+    84,
+    'Alois P. Heinz, <a href="/A291203/b291203.txt">Layers n = 0..48, flattened</a>',
+    undefined,
+  ],
+  [
+    'A342587',
+    42,
+    'Brendan McKay, <a href="/A342587/b342587.txt">Table of T(n,k) for n = 1..13</a>',
+    undefined,
+  ],
+  [
+    'A186715',
+    88,
+    'Jason Kimberley, <a href="/A186715/b186715.txt">Table of i, a(i) for i = 1..111 (n = 1..28)</a>',
+    undefined,
+  ],
+  [
+    'A238128',
+    78,
+    'Joerg Arndt and Alois P. Heinz, <a href="/A238128/b238128.txt">Table of n, a(n) for n = 0..35, flattened</a>',
+    undefined,
+  ],
+  [
+    'A246877',
+    20,
+    'Murray Elder, <a href="/A246877/b246877.txt">Table of n, a(n) for n = 5..23</a>',
+    undefined,
+  ],
+  [
+    'A306204',
+    100,
+    'Tomohiro Yamada, <a href="/A306204/b306204.txt">Table of n, a(n) for n = 1..99</a>',
+    undefined,
+  ],
+  [
+    'A007318',
+    78,
+    'N. J. A. Sloane, <a href="/A007318/b007318.txt">First 141 rows of Pascal\'s triangle, formatted as a simple linear sequence: (n, a(n)), n=0..10152.</a>',
+    { first: 0, last: 10152 },
+  ],
+  [
+    'A112309',
+    100,
+    'Rémy Sigrist, <a href="/A112309/b112309.txt">Table of n, a(n) for n = 1..8253</a> (rows for n = 1..985 flattened)',
+    { first: 1, last: 8253 },
+  ],
+  [
+    'A054535',
+    93,
+    'Robert Israel, <a href="/A054535/b054535.txt">Table of n, a(n) for n = 1..10011</a> (T(n,k) for n+k <= 142).',
+    { first: 1, last: 10011 },
+  ],
+];
+
+/**
+ * `/search?fmt=text` records oeis.org served on 2026-12-28 for non-index and valid b-file labels,
+ * cut to `%I %S %T %U %N %H %K %O %A` and otherwise verbatim.
+ */
+export const capturedBFileRangeSearchRecords = {
+  A213500: [
+    '%I A213500 #41 Apr 26 2020 15:18:29',
+    '%S A213500 1,4,2,10,7,3,20,16,10,4,35,30,22,13,5,56,50,40,28,16,6,84,77,65,50,',
+    '%T A213500 34,19,7,120,112,98,80,60,40,22,8,165,156,140,119,95,70,46,25,9,220,',
+    '%U A213500 210,192,168,140,110,80,52,28,10,286,275,255,228,196,161,125,90',
+    '%N A213500 Rectangular array T(n,k):  (row n) = b**c, where b(h) = h, c(h) = h + n - 1, n >= 1, h >= 1, and ** = convolution.',
+    '%H A213500 Clark Kimberling, <a href="/A213500/b213500.txt">Antidiagonals n = 1..60, flattened</a>',
+    '%K A213500 nonn,easy,tabl',
+    '%O A213500 1,2',
+    '%A A213500 _Clark Kimberling_, Jun 14 2012',
+  ].join('\n'),
+  A108625: [
+    '%I A108625 #104 Dec 27 2026 17:39:06',
+    '%S A108625 1,1,1,1,3,1,1,7,5,1,1,13,19,7,1,1,21,55,37,9,1,1,31,131,147,61,11,1,',
+    '%T A108625 1,43,271,471,309,91,13,1,1,57,505,1281,1251,561,127,15,1,1,73,869,',
+    '%U A108625 3067,4251,2751,923,169,17,1,1,91,1405,6637,12559,11253,5321,1415,217,19,1',
+    '%N A108625 Square array, read by antidiagonals, where row n equals the crystal ball sequence for the A_n lattice.',
+    '%H A108625 Alois P. Heinz, <a href="/A108625/b108625.txt">Antidiagonals n = 0..140, flattened</a>',
+    '%K A108625 nonn,tabl,changed',
+    '%O A108625 0,5',
+    '%A A108625 _Paul D. Hanna_, Jun 12 2005',
+  ].join('\n'),
+  A186715: [
+    '%I A186715 #51 Dec 15 2026 02:41:16',
+    '%S A186715 1,0,1,0,0,0,0,0,0,1,0,0,1,0,0,1,0,0,1,0,0,1,0,0,1,1,0,0,1,0,0,0,1,2,',
+    '%T A186715 0,0,1,0,0,0,1,9,0,0,1,0,0,0,1,49,0,0,1,0,0,0,1,455,0,0,1,0,1,0,0,1,',
+    '%U A186715 5783,2,0,0,1,0,8,0,0,1,90938,131,0,0,1,0,3917,0,0,1,1620479,123859',
+    '%N A186715 Irregular triangle C(n,k)=number of connected k-regular graphs on n vertices having girth at least five.',
+    '%H A186715 Jason Kimberley, <a href="/A186715/b186715.txt">Table of i, a(i) for i = 1..111 (n = 1..28)</a>',
+    '%K A186715 nonn,hard,tabf,changed',
+    '%O A186715 1,34',
+    '%A A186715 _Jason Kimberley_, Oct 17 2011',
+  ].join('\n'),
+  A342587: [
+    '%I A342587 #9 Mar 16 2021 08:29:20',
+    '%S A342587 1,1,2,1,12,6,1,86,108,24,1,840,2310,960,120,1,11642,65700,42960,9000,',
+    '%T A342587 720,1,227892,2583126,2510760,712320,90720,5040,1,6285806,142259628,',
+    '%U A342587 199357704,71310960,11481120,987840,40320,1,243593040,11012710470,21774014640,9501062760,1781015040',
+    '%N A342587 Triangle, read by rows: T(n,k) is the number of labeled order relations on n nodes in which the longest chain has k nodes (n>=1, 1<=k<=n).',
+    '%H A342587 Brendan McKay, <a href="/A342587/b342587.txt">Table of T(n,k) for n = 1..13</a>',
+    '%K A342587 nonn,tabl,nice',
+    '%O A342587 1,3',
+    '%A A342587 _R. J. Mathar_ and _Brendan McKay_, Mar 16 2021',
+  ].join('\n'),
+  A112309: [
+    '%I A112309 #21 Nov 26 2025 15:59:39',
+    '%S A112309 1,2,1,2,1,3,2,3,1,2,3,2,5,1,2,5,1,3,5,2,3,5,1,2,3,5,1,3,8,2,3,8,1,2,',
+    '%T A112309 3,8,2,5,8,1,2,5,8,1,3,5,8,2,3,5,8,1,2,3,5,8,2,5,13,1,2,5,13,1,3,5,13,',
+    '%U A112309 2,3,5,13,1,2,3,5,13,1,3,8,13,2,3,8,13,1,2,3,8,13,2,5,8,13,1,2,5,8,13,1,3',
+    '%N A112309 Triangle read by rows: row n gives terms in lazy Fibonacci representation of n.',
+    '%H A112309 Rémy Sigrist, <a href="/A112309/b112309.txt">Table of n, a(n) for n = 1..8253</a> (rows for n = 1..985 flattened)',
+    '%K A112309 nonn,tabf,easy',
+    '%O A112309 1,2',
+    '%A A112309 _N. J. A. Sloane_, Dec 01 2005',
+  ].join('\n'),
+} as const;
+
+/**
+ * Verbatim `program` (and `mathematica` when present) arrays from `/A######?fmt=json` records
+ * oeis.org served on 2026-12-28 covering no-space and lowercase program tags.
+ */
+export const capturedProgramSections = {
+  A035328: {
+    mathematica: ['Table[n(2n-1)(2n+1),{n,0,40}] (* _Harvey P. Dale_, Jan 11 2014 *)'],
+    program: [
+      '(Magma)[n*(2*n-1)*(2*n+1): n in [0..40]]; // _Vincenzo Librandi_, Jun 07 2011',
+      '(PARI) vector(100,n,(n-1)*(2*n-1)*(2*n-3)) \\\\ _Derek Orr_, Jan 29 2015',
+    ],
+  },
+  A091690: {
+    program: [
+      '(PARI) forprime(p=2,400,n=2;while(numbpart(n)%p,n=n+1);print1(n","))',
+      '(PARI) first(n) = { my(res = vector(n, i, oo), todo = [1..n], pr = Set(primes(n)), prmap = Map()); for(i = 1, n, mapput(prmap, pr[i], todo[i]) ); for(i = 1, oo, c = numbpart(i); j = 1; while(j <= #pr && pr[j] <= c, if(c % pr[j] == 0, res[mapget(prmap, pr[j])] = i; pr = setminus(pr, Set(pr[j])); ); j++ ); if(#pr == 0, return(res) ) ); res } \\\\ _David A. Corneth_, Jan 05 2023',
+      "(sh) i=2; c=1; while [ $i -le 20000 ]; do if [ `factor $i | wc -w` = 2 ]; then awk '/^'$i' / {print \"'$c' \" $2;exit}' b046641.txt; let c+=1; if [ $i = 2 ]; then i=1; fi; fi; let i+=2; done # _M. F. Hasler_, Oct 20 2008",
+    ],
+  },
+  A195825: {
+    program: [
+      "(GW-BASIC)' A program (with two A-numbers) for the table of example section.",
+      '10 DIM A057077(100), A195152(15,10), T(15,10)',
+      "20 FOR k = 1 TO 10   'Column 1-10",
+      "30   T(0, k) = 1     'Row 0",
+      "40   FOR n = 1 TO 15 'Rows 1-15",
+      '50     FOR j = 1 TO n',
+      '60       IF A195152(j,k) <= n THEN T(n,k) = T(n,k) + A057077(j-1) * T(n - A195152(j,k),k)',
+      '70     NEXT j',
+      '80   NEXT n',
+      '90 NEXT k',
+      '100 FOR n = 0 TO 15',
+      '110   FOR j = 1 TO 10',
+      '120     PRINT T(n,k);',
+      '130   NEXT k',
+      '140   PRINT',
+      '150 NEXT n',
+      '160 END',
+      "170 '_Omar E. Pol_, Jun 18 2012",
+    ],
+  },
+  A104521: {
+    program: [
+      '(zsh)',
+      '#! /usr/bin/env zsh',
+      'function N { local w=$1; for (( i=0; i<7; i+=1 )); do echo $w; w=$(echo $w | S); done }',
+      "function S { sed 's/1/1_1/g; s/0/1/g; s/_/0/g;' } # 0->1, 1->101",
+      'N "0"',
+      '# _Joerg Arndt_, Apr 24 2005',
+    ],
+  },
+  A119611: {
+    program: [
+      '(GAP) # See the Code Golf Stack Exchange link.',
+      '(bc) /* See the Code Golf Stack Exchange link. */',
+      '(C) // See the Code Golf Stack Exchange link.',
+    ],
+  },
+  A003094: {
+    program: ['(nauty) geng -c $n | planarg -q | countg -q # _Georg Grasegger_, Jul 06 2023'],
+  },
+  A187927: {
+    program: ['(plantri) plantri -p -c2 -m3 -x -u -v n  ; or'],
+  },
+  A390670: {
+    program: ['(Python) # see links', '(clingo) % see links'],
+  },
+} as const;
+
+/**
  * `/A######?fmt=json` records oeis.org served on 2026-10-01 for three of
  * {@link capturedSearchRecords}, without their section arrays.
  */
@@ -834,6 +1075,22 @@ export const htmlMaintenanceBody =
 
 /** The plain-text 403 body `/search` returns past result 110. */
 export const signInRefusalBody = 'Sign in to see search results past the first 100.\n';
+
+/**
+ * Single-line HTTP 200 `text/plain` bodies `/search?fmt=text` returned on 2026-12-28 when OEIS
+ * could not parse the query (`-keyword:dead`, `-0.5772156649`, `seq:_`, `keyword:`, `author:`,
+ * `seq:_,_`).
+ */
+export const capturedQueryParseErrors = {
+  onlyNegativeTerms: 'Could not parse search query: search has only negative terms\n',
+  emptyPrefixSeq:
+    'Could not parse search query: "seq:" must be followed immediately by search words\n',
+  emptyPrefixKeyword:
+    'Could not parse search query: "keyword:" must be followed immediately by search words\n',
+  emptyPrefixAuthor:
+    'Could not parse search query: "author:" must be followed immediately by search words\n',
+  invalidSequenceSearch: 'Could not parse search query: invalid sequence search: _\n',
+} as const;
 
 /** A b-file as OEIS serves it: `#` comment lines, then one `n a(n)` pair per line. */
 export function bFileText(terms: readonly string[], firstIndex = 0): string {
