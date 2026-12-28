@@ -156,6 +156,11 @@ export interface BFileTerm {
  */
 export type BFileRead =
   | {
+      /**
+       * File modification time in ISO 8601 UTC (`YYYY-MM-DDTHH:mm:ss.sssZ`), parsed from the
+       * b-file response's `Last-Modified` header; absent when missing or unparseable.
+       */
+      bFileModified?: string;
       /** True while the file goes on past `lastIndex`. */
       cut: boolean;
       /** n of the file's first pair; absent when its first page holds none. */
@@ -215,4 +220,130 @@ export interface BFileOptions extends UpstreamCallOptions {
   fromIndex?: number | undefined;
   /** Fill up to this many terms starting at fromIndex, if the adjacent part can be joined. */
   limit?: number;
+}
+
+/** Why {@link OeisService.readBFileForStaging} stopped before the end of the b-file. */
+export type BFileStageStopReason =
+  'deadline' | 'etag_changed' | 'first_mib_only' | 'pacer_shed' | 'upstream_error';
+
+/** Common fields shared by complete and partial b-file staging reads. */
+interface BFileStageOkBase {
+  /**
+   * File modification time in ISO 8601 UTC (`YYYY-MM-DDTHH:mm:ss.sssZ`), parsed from the
+   * b-file response's `Last-Modified` header; absent when missing or unparseable.
+   */
+  bFileModified?: string;
+  /** n of the first staged pair; absent when no pairs were parsed. */
+  firstIndex?: number;
+  /** n of the last staged pair; absent when no pairs were parsed. */
+  lastIndex?: number;
+  /**
+   * Whole lines across the read parts that are neither blank, a `#` comment, nor an `n a(n)`
+   * pair (overlap counted once); they were skipped. Absent when there are none.
+   */
+  malformedLines?: number;
+  /** Total file size when upstream stated it (`Content-Range` total or `Content-Length`). */
+  sizeInBytes?: number;
+  /**
+   * Set when any read part had a boundary line longer than the 4 KiB overlap between pages, so
+   * neither adjacent page held it whole and it was skipped.
+   */
+  skippedLine?: true;
+  status: 'ok';
+  /** Every parsed `n a(n)` pair across the read parts, deduplicated in file order. */
+  terms: BFileTerm[];
+}
+
+/**
+ * Result of sequentially reading a b-file from page 0 for DataCanvas staging. When
+ * `stageComplete` is `true`, `terms` holds every parsed pair in the file; when `false`, `terms`
+ * holds the consistent prefix read from page 0's version before `stopReason` halted the walk,
+ * with `stagedThrough` naming the last staged index (absent when 0 pairs were parsed).
+ */
+export type BFileStageRead =
+  | (BFileStageOkBase & {
+      cut: false;
+      stageComplete: true;
+    })
+  | (BFileStageOkBase & {
+      cut: true;
+      stageComplete: false;
+      /** Last index `n` included in the partial staged prefix; absent when 0 pairs were parsed. */
+      stagedThrough?: number;
+      /** Why the sequential read stopped before reaching the end of the file. */
+      stopReason: BFileStageStopReason;
+    })
+  /** The entry has no b-file: a `404`, or a file OEIS synthesized from the data line. */
+  | { status: 'missing' };
+
+/** Options for {@link OeisService.readBFileForStaging}. */
+export type BFileStageOptions = UpstreamCallOptions;
+
+/**
+ * Result of reading one contributor-linked text file under `https://oeis.org/A######/<file>`.
+ */
+export type FileRead =
+  | {
+      /** Canonical 6- or 7-digit A-number from the URL path. */
+      aNumber: string;
+      /** Normalized MIME type with parameters stripped (e.g. `text/plain`, `text/html`). */
+      contentType: string;
+      /**
+       * Set on a file larger than 1 MiB that cannot be read past its first 1 MiB: upstream
+       * answered without byte ranges or without a strong ETag / Last-Modified validator.
+       */
+      firstMibOnly?: true;
+      /**
+       * File modification time in ISO 8601 UTC (`YYYY-MM-DDTHH:mm:ss.sssZ`), parsed from the
+       * response's `Last-Modified` header; absent when missing or unparseable.
+       */
+      modified?: string;
+      /**
+       * UTF-8 byte offset to pass next when more of the file remains after this slice; absent at
+       * EOF or when `firstMibOnly` prevented reading past the first 1 MiB.
+       */
+      nextOffset?: number;
+      /**
+       * Set when the slice wanted bytes from `startPart + 1`, but that optional second part failed
+       * transiently, ran out of deadline, or changed version; `text` holds the clean slice from
+       * `startPart` and `nextOffset` resumes from it.
+       */
+      nextPartUnavailable?: true;
+      /** Caller-requested zero-based UTF-8 byte offset. */
+      offset: number;
+      /**
+       * Set when `offset > 0` and `offset` lies at or past the known end of the file (including
+       * 0-byte files). `text` is `""` and `shownBytes` is `0`.
+       */
+      pastEnd?: true;
+      /** Length of the returned slice in UTF-8 bytes (`0` when `text` is empty). */
+      shownBytes: number;
+      /** Total file size in bytes when upstream stated it (`Content-Range` total or `Content-Length`). */
+      sizeInBytes?: number;
+      status: 'ok';
+      /** Decoded UTF-8 text of the returned byte slice. */
+      text: string;
+      /** Canonical fetch URL (`https://oeis.org/A######/<file>`). */
+      url: string;
+    }
+  /** Upstream answered `404` for the linked file URL. */
+  | { status: 'not_found' }
+  /**
+   * Upstream served a disallowed media type (discarded unread) or the first 8 KiB of part 0
+   * contained a NUL byte (`binary: true`).
+   */
+  | {
+      /** Set when the MIME type was allowlisted, but part 0 contained a NUL byte in its first 8 KiB. */
+      binary?: true;
+      /** Normalized MIME type with parameters stripped, or `"unknown"` when absent. */
+      contentType: string;
+      status: 'not_text';
+    };
+
+/** Options for {@link FileRead} retrieval. */
+export interface ReadFileOptions extends UpstreamCallOptions {
+  /** UTF-8 byte limit for the returned slice (≥ 1; capped at 500,000). Default 20,000. */
+  limit?: number | undefined;
+  /** Zero-based UTF-8 byte offset to start reading from (≥ 0). Default 0. */
+  offset?: number | undefined;
 }

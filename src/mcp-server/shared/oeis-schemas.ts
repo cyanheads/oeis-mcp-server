@@ -177,7 +177,7 @@ export const pagedListEnrichment = {
     .number()
     .optional()
     .describe(
-      'Total rows: the match count OEIS reported, or for outgoing cross-references the number of distinct A-numbers the entry names.',
+      'Total rows: the match count OEIS reported, or for outgoing cross-references the number of distinct A-numbers the entry names, including expanded ascending written ranges.',
     ),
   effectiveQuery: z
     .string()

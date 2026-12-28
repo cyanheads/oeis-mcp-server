@@ -1,12 +1,13 @@
 /**
  * @fileoverview oeis_get_cross_refs — lists sequences related to an OEIS entry: the A-numbers its
- * cross-reference lines name (outgoing, resolved to names and terms one page at a time), or the
- * entries that mention it (incoming).
+ * cross-reference lines name (outgoing, expanding ascending written ranges and resolving names and
+ * terms one page at a time), or the entries that mention it (incoming).
  * @module mcp-server/tools/definitions/oeis-get-cross-refs
  */
 
 import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { lifecycleNotice } from '@/mcp-server/shared/lifecycle-notice.js';
 import { bFileLine, codeSpan, fence, inline } from '@/mcp-server/shared/markdown.js';
 import {
   ANumberSchema,
@@ -17,10 +18,19 @@ import {
   pagedListEnrichment,
   pageStartSchema,
 } from '@/mcp-server/shared/oeis-schemas.js';
+import { toANumber } from '@/services/oeis/normalize-record.js';
 import { DEFAULT_DEADLINE_MS, getOeisService } from '@/services/oeis/oeis-service.js';
-import type { SequenceSummary } from '@/services/oeis/types.js';
+import type { SequenceRecord, SequenceSummary } from '@/services/oeis/types.js';
 
 const A_NUMBER = /\bA\d{6,7}(?!\d)/g;
+
+/** Largest ascending A-number span (`end - start`) expanded from a written range. */
+const MAX_RANGE_SPAN = 200;
+
+/** Arithmetic and comparison operators adjacent to a dash-joined pair that mark an expression. */
+const DASH_OPERATORS = new Set(['=', '+', '-', '*', '/', '^', '<', '>']);
+
+const WORD_CHAR = /\w/;
 
 /**
  * Batch-lookup failures that degrade the page to unresolved rows instead of failing the call, each
@@ -34,12 +44,26 @@ const DEGRADING_CODES: ReadonlyMap<JsonRpcErrorCode, string> = new Map([
 
 const DEFAULT_RETRY_AFTER_SECONDS = 10;
 
-/** One distinct A-number named in an entry's cross-reference lines. */
-interface OutgoingRef {
+/** One distinct A-number named in an entry's cross-reference lines or expanded from a written range. */
+export interface OutgoingRef {
   aNumber: string;
-  /** Index into the cross-reference lines of the first line naming it. */
+  /** True while every appearance came from expanding a written range rather than a direct mention. */
+  fromRange: boolean;
+  /** Index into the cross-reference lines of the first line naming or spanning it. */
   lineIndex: number;
   note?: string;
+}
+
+interface ParenSpan {
+  close: number;
+  hasEq: boolean;
+}
+
+interface MentionToken {
+  aNumber: string;
+  end: number;
+  num: number;
+  start: number;
 }
 
 /** Outcome of resolving one page of A-numbers to summary rows. */
@@ -47,45 +71,203 @@ type NameResolution =
   | { kind: 'resolved'; rows: Map<string, SequenceSummary> }
   | { kind: 'degraded'; failure: string; retryAfterSeconds: number };
 
-/** The index of the `)` that balances each `(` in the line; an unclosed `(` has no entry. */
-function closingParens(line: string): Map<number, number> {
-  const closes = new Map<number, number>();
-  const open: number[] = [];
-  for (let i = 0; i < line.length; i++) {
-    if (line[i] === '(') open.push(i);
-    else if (line[i] === ')') {
-      const at = open.pop();
-      if (at !== undefined) closes.set(at, i);
-    }
-  }
-  return closes;
-}
-
-/** The parenthetical immediately after position `at` (spaces skipped, nesting balanced), if any. */
-function noteAt(line: string, at: number, closes: ReadonlyMap<number, number>): string | undefined {
-  let open = at;
-  while (line[open] === ' ') open++;
-  const close = closes.get(open);
-  return close === undefined ? undefined : line.slice(open + 1, close).trim() || undefined;
+function isHorizontalSpace(ch: string | undefined): boolean {
+  return ch === ' ' || ch === '\t';
 }
 
 /**
- * The distinct A-numbers named in the cross-reference lines, in order of first appearance, without
- * the entry itself. A note is the first parenthetical written beside any mention of the A-number.
+ * Balanced `(` positions in `line` mapped to their closing `)` index and whether any `=` appears
+ * inside the span. An unclosed `(` has no entry.
  */
-function outgoingRefs(aNumber: string, lines: readonly string[]): OutgoingRef[] {
+function parenSpans(line: string): Map<number, ParenSpan> {
+  const spans = new Map<number, ParenSpan>();
+  const stack: { open: number; hasEq: boolean }[] = [];
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '(') {
+      stack.push({ open: i, hasEq: false });
+    } else if (ch === '=') {
+      const top = stack.at(-1);
+      if (top) top.hasEq = true;
+    } else if (ch === ')') {
+      const top = stack.pop();
+      if (top !== undefined) {
+        spans.set(top.open, { close: i, hasEq: top.hasEq });
+        const parent = stack.at(-1);
+        if (parent && top.hasEq) parent.hasEq = true;
+      }
+    }
+  }
+  return spans;
+}
+
+/** Bounds of the balanced parenthetical immediately after position `at` (spaces skipped), if any. */
+function parenAfter(
+  line: string,
+  at: number,
+  spans: ReadonlyMap<number, ParenSpan>,
+): { open: number; close: number } | undefined {
+  let open = at;
+  while (line[open] === ' ') open++;
+  const span = spans.get(open);
+  return span === undefined ? undefined : { open, close: span.close };
+}
+
+function noteOf(
+  line: string,
+  paren: { open: number; close: number } | undefined,
+): string | undefined {
+  return paren === undefined
+    ? undefined
+    : line.slice(paren.open + 1, paren.close).trim() || undefined;
+}
+
+/**
+ * True when `at` opens a direct (no space) balanced parenthetical starting with `n`, `k`, or `m`
+ * followed by a non-word character (or `)`) and containing no `=`, such as `A000051(n)` or
+ * `A000225(n+1)`.
+ */
+function isArgParen(line: string, at: number, spans: ReadonlyMap<number, ParenSpan>): boolean {
+  if (line[at] !== '(') return false;
+  const span = spans.get(at);
+  if (!span || span.hasEq) return false;
+  const first = line[at + 1];
+  if (first !== 'n' && first !== 'k' && first !== 'm') return false;
+  const next = line[at + 2];
+  return at + 2 === span.close || (next !== undefined && !WORD_CHAR.test(next));
+}
+
+/**
+ * Classifies `line[from..to)` between two consecutive A-number tokens (after any balanced
+ * parenthetical on the first) as a dash joiner, a non-dash joiner, or neither.
+ */
+function joinerKind(line: string, from: number, to: number): 'dash' | 'plain' | undefined {
+  let lo = from;
+  let hi = to;
+  while (lo < hi && isHorizontalSpace(line[lo])) lo++;
+  while (hi > lo && isHorizontalSpace(line[hi - 1])) hi--;
+  const len = hi - lo;
+  if (len === 0) return undefined;
+  if (len === 1) {
+    const ch = line[lo];
+    return ch === '-' || ch === '\u2013' || ch === '\u2014' ? 'dash' : undefined;
+  }
+  if (len === 2) {
+    if (line[lo] === '.' && line[lo + 1] === '.') return 'plain';
+    if (lo > from && hi < to && line.slice(lo, hi).toLowerCase() === 'to') return 'plain';
+    return undefined;
+  }
+  if (len === 3) {
+    return line[lo] === '.' && line[lo + 1] === '.' && line[lo + 2] === '.' ? 'plain' : undefined;
+  }
+  if (len === 4 && lo > from && hi < to && line.slice(lo, hi).toLowerCase() === 'thru') {
+    return 'plain';
+  }
+  if (len === 7 && lo > from && hi < to && line.slice(lo, hi).toLowerCase() === 'through') {
+    return 'plain';
+  }
+  if (line[lo] === ',' && line[hi - 1] === ',') {
+    let innerLo = lo + 1;
+    let innerHi = hi - 1;
+    while (innerLo < innerHi && isHorizontalSpace(line[innerLo])) innerLo++;
+    while (innerHi > innerLo && isHorizontalSpace(line[innerHi - 1])) innerHi--;
+    if (
+      innerHi - innerLo === 3 &&
+      line[innerLo] === '.' &&
+      line[innerLo + 1] === '.' &&
+      line[innerLo + 2] === '.'
+    ) {
+      return 'plain';
+    }
+  }
+  return undefined;
+}
+
+/** True when the nearest non-space character before `firstStart` or after `secondEnd` is an operator. */
+function hasAdjacentOperator(line: string, firstStart: number, secondEnd: number): boolean {
+  let before = firstStart - 1;
+  while (before >= 0 && isHorizontalSpace(line[before])) before--;
+  if (before >= 0 && DASH_OPERATORS.has(line[before] ?? '')) return true;
+
+  let after = secondEnd;
+  while (after < line.length && isHorizontalSpace(line[after])) after++;
+  return after < line.length && DASH_OPERATORS.has(line[after] ?? '');
+}
+
+/**
+ * The distinct A-numbers named in the cross-reference lines — expanding ascending written ranges up
+ * to span 200 — in order of first appearance, without the entry itself. A note is the first
+ * parenthetical written beside any direct mention of the A-number.
+ */
+export function outgoingRefs(aNumber: string, lines: readonly string[]): OutgoingRef[] {
   const refs = new Map<string, OutgoingRef>();
+  const expandedRanges = new Set<string>();
+
+  const addRef = (
+    ref: string,
+    lineIndex: number,
+    note: string | undefined,
+    fromRange: boolean,
+  ): void => {
+    if (ref === aNumber) return;
+    const known = refs.get(ref);
+    if (!known) {
+      refs.set(ref, { aNumber: ref, lineIndex, ...(note && { note }), fromRange });
+      return;
+    }
+    if (!fromRange) {
+      known.fromRange = false;
+      if (note && !known.note) known.note = note;
+    }
+  };
+
   lines.forEach((line, lineIndex) => {
-    const closes = closingParens(line);
+    const tokens: MentionToken[] = [];
     for (const match of line.matchAll(A_NUMBER)) {
       const ref = match[0];
-      if (ref === aNumber) continue;
-      const note = noteAt(line, match.index + ref.length, closes);
-      const known = refs.get(ref);
-      if (!known) refs.set(ref, { aNumber: ref, lineIndex, ...(note && { note }) });
-      else if (note && !known.note) known.note = note;
+      tokens.push({
+        aNumber: ref,
+        num: Number.parseInt(ref.slice(1), 10),
+        start: match.index,
+        end: match.index + ref.length,
+      });
+    }
+    if (!tokens.length) return;
+
+    const spans = parenSpans(line);
+
+    for (let i = 0; i < tokens.length; i++) {
+      const first = tokens[i];
+      if (!first) continue;
+      const firstParen = parenAfter(line, first.end, spans);
+      const known = refs.get(first.aNumber);
+      const note = first.aNumber !== aNumber && !known?.note ? noteOf(line, firstParen) : undefined;
+      addRef(first.aNumber, lineIndex, note, false);
+
+      const second = tokens[i + 1];
+      if (!second) continue;
+
+      const span = second.num - first.num;
+      if (span <= 1 || span > MAX_RANGE_SPAN) continue;
+
+      const afterFirst =
+        firstParen !== undefined && firstParen.close < second.start
+          ? firstParen.close + 1
+          : first.end;
+      const kind = joinerKind(line, afterFirst, second.start);
+      if (!kind) continue;
+      if (isArgParen(line, first.end, spans) || isArgParen(line, second.end, spans)) continue;
+      if (kind === 'dash' && hasAdjacentOperator(line, first.start, second.end)) continue;
+
+      const rangeKey = `${first.num}:${second.num}`;
+      if (expandedRanges.has(rangeKey)) continue;
+      expandedRanges.add(rangeKey);
+      for (let n = first.num + 1; n < second.num; n++) {
+        addRef(toANumber(n), lineIndex, undefined, true);
+      }
     }
   });
+
   return [...refs.values()];
 }
 
@@ -198,7 +380,7 @@ const RelatedSchema = z
       .number()
       .optional()
       .describe(
-        'Outgoing only: 0-based index into lines of the first cross-reference line naming this A-number.',
+        'Outgoing only: 0-based index into lines of the first cross-reference line naming this A-number (or a written range covering it).',
       ),
   })
   .describe('One related sequence.');
@@ -206,7 +388,7 @@ const RelatedSchema = z
 export const oeisGetCrossRefs = tool('oeis_get_cross_refs', {
   title: 'Get OEIS Cross-References',
   description:
-    "List sequences related to an OEIS entry. direction outgoing returns the A-numbers named in the entry's cross-reference (Cf.) lines, with any parenthetical note beside each; direction incoming returns entries that mention this A-number anywhere. Each row carries the related sequence's name and first terms. 10 rows per page.",
+    "List sequences related to an OEIS entry. direction outgoing returns the A-numbers named in the entry's cross-reference (Cf.) lines, expanding ascending written ranges up to span 200, with any parenthetical note beside each written mention; direction incoming returns entries that mention this A-number anywhere. Each row carries the related sequence's name and first terms. 10 rows per page.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     aNumber: ANumberSchema,
@@ -241,7 +423,15 @@ export const oeisGetCrossRefs = tool('oeis_get_cross_refs', {
       .optional()
       .describe('Pass as start for the next page; absent on the last reachable page.'),
   }),
-  enrichment: pagedListEnrichment,
+  enrichment: {
+    ...pagedListEnrichment,
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Guidance: the entry is withdrawn (dead) or its A-number reserved or recycled; why nothing matched, degraded name lookup, how to narrow the query, or how to reach the next page.',
+      ),
+  },
   errors: [
     {
       reason: 'sequence_not_found',
@@ -266,7 +456,7 @@ export const oeisGetCrossRefs = tool('oeis_get_cross_refs', {
       retryable: true,
       thrownBy: 'service',
       recovery:
-        'oeis.org answered 429 Too Many Requests; wait as long as the retryAfter in the error data says (seconds, or an HTTP date), or 30 seconds if none is shown, then call oeis_get_cross_refs again.',
+        'oeis.org answered 429 Too Many Requests; wait the retryAfter seconds in the error data, or 30 seconds if none is shown, then call oeis_get_cross_refs again.',
     },
   ],
 
@@ -279,6 +469,7 @@ export const oeisGetCrossRefs = tool('oeis_get_cross_refs', {
     let related: z.infer<typeof RelatedSchema>[];
     let total: number | undefined;
     let lines: string[] | undefined;
+    let hasRangeExpandedTail = false;
     const startedAt = Date.now();
     const remainingMs = () => Math.max(0, DEFAULT_DEADLINE_MS - (Date.now() - startedAt));
 
@@ -291,16 +482,23 @@ export const oeisGetCrossRefs = tool('oeis_get_cross_refs', {
       total = page.total;
       start = page.start ?? start;
       related = page.rows.map((row) => ({ ...row, resolved: true }));
+      let record: SequenceRecord | undefined;
+      if (page.status === 'none') {
+        record = await service.getRecord(aNumber, ctx, { deadlineMs: remainingMs() });
+        if (!record) {
+          throw ctx.fail('sequence_not_found', `OEIS has no entry ${aNumber}.`, { aNumber });
+        }
+      } else {
+        record = service.getCachedRecord(aNumber);
+      }
+      const lifecycle = record ? lifecycleNotice(record.keywords) : undefined;
+      if (lifecycle) notices.push(lifecycle);
       if (start < input.start) {
         notices.push(
           `Start ${input.start} is past the last of ${total} entries; this is the last page, from start ${start}.`,
         );
       }
       if (page.status === 'none') {
-        const record = await service.getRecord(aNumber, ctx, { deadlineMs: remainingMs() });
-        if (!record) {
-          throw ctx.fail('sequence_not_found', `OEIS has no entry ${aNumber}.`, { aNumber });
-        }
         notices.push('No other OEIS entry mentions this A-number.');
       }
       if (page.status === 'too_many') {
@@ -313,9 +511,12 @@ export const oeisGetCrossRefs = tool('oeis_get_cross_refs', {
       if (!record) {
         throw ctx.fail('sequence_not_found', `OEIS has no entry ${aNumber}.`, { aNumber });
       }
+      const lifecycle = lifecycleNotice(record.keywords);
+      if (lifecycle) notices.push(lifecycle);
       lines = record.crossReferences;
       const refs = outgoingRefs(aNumber, lines);
       total = refs.length;
+      hasRangeExpandedTail = refs.some((ref, i) => i >= MAX_START + PAGE_SIZE && ref.fromRange);
       const pageRefs = refs.slice(start, start + PAGE_SIZE);
       const resolution: NameResolution = pageRefs.length
         ? await resolveNames(pageRefs, ctx, remainingMs())
@@ -356,11 +557,15 @@ export const oeisGetCrossRefs = tool('oeis_get_cross_refs', {
         notices.push(
           `Showing ${start + 1}-${start + related.length} of ${total}; call again with start ${nextStart} for the next page.`,
         );
+      } else if (direction === 'outgoing') {
+        notices.push(
+          hasRangeExpandedTail
+            ? `Only the first ${MAX_START + PAGE_SIZE} of ${total} related A-numbers can be paged here; lines shows the cross-reference lines verbatim but does not name range interiors individually.`
+            : `Only the first ${MAX_START + PAGE_SIZE} of ${total} related A-numbers can be paged here; lines names the rest.`,
+        );
       } else {
         notices.push(
-          direction === 'outgoing'
-            ? `Only the first ${MAX_START + PAGE_SIZE} of ${total} related A-numbers can be paged here; lines names the rest.`
-            : `OEIS lists only the first ${MAX_START + PAGE_SIZE} of ${total} entries that mention ${aNumber} without an account; narrow with oeis_search_sequences, e.g. "${aNumber} keyword:core".`,
+          `OEIS lists only the first ${MAX_START + PAGE_SIZE} of ${total} entries that mention ${aNumber} without an account; narrow with oeis_search_sequences, e.g. "${aNumber} keyword:core".`,
         );
       }
       ctx.enrich.truncated({ shown: related.length, cap: PAGE_SIZE, guidance: notices.join(' ') });

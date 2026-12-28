@@ -13,9 +13,13 @@ import { JsonRpcErrorCode, serviceUnavailable } from '@cyanheads/mcp-ts-core/err
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { createPacer } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { oeisGetCrossRefs } from '@/mcp-server/tools/definitions/oeis-get-cross-refs.tool.js';
+import { pagedListEnrichment } from '@/mcp-server/shared/oeis-schemas.js';
+import {
+  oeisGetCrossRefs,
+  outgoingRefs,
+} from '@/mcp-server/tools/definitions/oeis-get-cross-refs.tool.js';
 import { OeisService } from '@/services/oeis/oeis-service.js';
-import { cpuMsAsync } from '../fixtures/cpu-time.js';
+import { cpuMs, cpuMsAsync } from '../fixtures/cpu-time.js';
 import {
   capturedBFileSearchRecords,
   capturedSearchRecords,
@@ -36,7 +40,13 @@ import {
 } from '../fixtures/oeis-upstream.js';
 import { codeTexts, elements, headings, render } from '../fixtures/rendered-markdown.js';
 import { hang, res, scriptedFetch } from '../fixtures/scripted-fetch.js';
-import { blocksText, queryOf, serviceOver, withBackoff } from '../fixtures/tool-service.js';
+import {
+  blocksText,
+  immediatePacer,
+  queryOf,
+  serviceOver,
+  withBackoff,
+} from '../fixtures/tool-service.js';
 
 const holder = vi.hoisted(() => ({ service: undefined as unknown }));
 vi.mock('@/services/oeis/oeis-service.js', async (importOriginal) => ({
@@ -487,6 +497,966 @@ describe('oeis_get_cross_refs', () => {
       });
     });
 
+    describe('range expansion', () => {
+      /** Fetches a single page of outgoing cross-refs with every requested A-number resolved. */
+      const expandPage = async (
+        aNumber: string,
+        xref: string[],
+        options: { expectedBatch: string[]; start?: number },
+      ) =>
+        crossRefs(
+          { aNumber, ...(options.start !== undefined && { start: options.start }) },
+          record(recordWith({ number: Number(aNumber.slice(1)), xref })),
+          page(batchPage(...options.expectedBatch)),
+        );
+
+      describe('characterization — non-range forms stay endpoints-only', () => {
+        it.each<[string, string, string[], string[]]>([
+          [
+            'function-argument parens on both endpoints (A377701)',
+            'A377701',
+            ['A000225(n) counts the interval from A000051(n) to A000225(n+1).'],
+            ['A000225', 'A000051'],
+          ],
+          [
+            'trailing = after dash pair (A089473 accepted miss)',
+            'A089473',
+            ['Cf. A090031 - A090036 = other sliding block puzzles.'],
+            ['A090031', 'A090036'],
+          ],
+          [
+            'leading * before dash pair (A190589)',
+            'A190589',
+            ['Equals 2*A190586 - A190587.'],
+            ['A190586', 'A190587'],
+          ],
+          [
+            'trailing = in difference equation (A366749)',
+            'A366749',
+            ['The version for alternating prime indices is A346697 - A346698 = A316524.'],
+            ['A346697', 'A346698', 'A316524'],
+          ],
+          [
+            'descending dash pair with leading = (A000200)',
+            'A000200',
+            ['A000200 = A000602 - A000022 for n>0.'],
+            ['A000602', 'A000022'],
+          ],
+          [
+            'descending word joiner without arithmetic operator',
+            'A000045',
+            ['Cf. A000602 to A000022.'],
+            ['A000602', 'A000022'],
+          ],
+          [
+            'equal endpoints',
+            'A000045',
+            ['Cf. A000050 - A000050, A000060 to A000060.'],
+            ['A000050', 'A000060'],
+          ],
+          [
+            'span 201 (just past the 200 cap)',
+            'A000045',
+            ['Cf. A100000 - A100201.'],
+            ['A100000', 'A100201'],
+          ],
+          [
+            'word joiner without surrounding whitespace',
+            'A000045',
+            ['Cf. A010360to A010363, A010370 (a)to A010373, A010380 (a)through A010383.'],
+            ['A010360', 'A010363', 'A010370', 'A010373', 'A010380', 'A010383'],
+          ],
+          [
+            'chained subtraction A - B - C',
+            'A000045',
+            ['Cf. A000001 - A000003 - A000005.'],
+            ['A000001', 'A000003', 'A000005'],
+          ],
+          [
+            'parenthetical containing another A-number before dash',
+            'A000045',
+            ['Cf. A000001 (see A000002) - A000005.'],
+            ['A000001', 'A000002', 'A000005'],
+          ],
+          [
+            'single-dot sentence break and four-dot run',
+            'A000045',
+            ['See A000001. A000004....A000007.'],
+            ['A000001', 'A000004', 'A000007'],
+          ],
+        ])('leaves %s unexpanded', async (_label, aNumber, xref, expected) => {
+          const { result } = await expandPage(aNumber, xref, { expectedBatch: expected });
+          expect(result.isError).toBeUndefined();
+          expect(related(result).map((row) => row.aNumber)).toEqual(expected);
+          expect(structured(result).totalCount).toBe(expected.length);
+        });
+
+        it('leaves self-equal range empty with the no-other-A-numbers notice', async () => {
+          const { calls, result } = await crossRefs(
+            { aNumber: 'A000045' },
+            record(withXref(['Cf. A000045 - A000045.'])),
+          );
+          expect(calls).toHaveLength(1);
+          expect(related(result)).toEqual([]);
+          expect(structured(result).totalCount).toBe(0);
+          expect(structured(result).notice).toContain('names no other A-numbers');
+        });
+      });
+
+      it('expands A005188 (A010343 to A010354 (bases 4 to 9)) across pages with note on A010354 on both surfaces', async () => {
+        const xref = [
+          'Cf. A001694, A007532, A005934, A003321, A014576, A046074.',
+          'Similar to but different from A023052.',
+          'Cf. A151543.',
+          'Cf. A010343 to A010354 (bases 4 to 9). - _R. J. Mathar_, Jun 28 2009',
+        ];
+        const page0Expected = [
+          'A001694',
+          'A007532',
+          'A005934',
+          'A003321',
+          'A014576',
+          'A046074',
+          'A023052',
+          'A151543',
+          'A010343',
+          'A010344',
+        ];
+        const page1Expected = [
+          'A010345',
+          'A010346',
+          'A010347',
+          'A010348',
+          'A010349',
+          'A010350',
+          'A010351',
+          'A010352',
+          'A010353',
+          'A010354',
+        ];
+
+        const first = await expandPage('A005188', xref, {
+          start: 0,
+          expectedBatch: page0Expected,
+        });
+        expect(first.result.isError).toBeUndefined();
+        expect(structured(first.result)).toMatchObject({
+          totalCount: 20,
+          shown: 10,
+          truncated: true,
+          nextStart: 10,
+        });
+        expect(related(first.result).map((row) => row.aNumber)).toEqual(page0Expected);
+        expect(related(first.result)[9]).toMatchObject({ aNumber: 'A010344', lineIndex: 3 });
+        expect(related(first.result)[9]).not.toHaveProperty('note');
+        expect(textOf(first.result)).toContain('## 10. A010344:');
+        expect(textOf(first.result)).toContain('**20 total**');
+
+        const second = await expandPage('A005188', xref, {
+          start: 10,
+          expectedBatch: page1Expected,
+        });
+        expect(second.result.isError).toBeUndefined();
+        expect(structured(second.result)).toMatchObject({
+          totalCount: 20,
+          shown: 10,
+          truncated: false,
+        });
+        expect(structured(second.result)).not.toHaveProperty('nextStart');
+        expect(related(second.result).map((row) => row.aNumber)).toEqual(page1Expected);
+        for (const row of related(second.result).slice(0, 9)) {
+          expect(row.lineIndex).toBe(3);
+          expect(row).not.toHaveProperty('note');
+        }
+        expect(related(second.result)[9]).toMatchObject({
+          aNumber: 'A010354',
+          lineIndex: 3,
+          note: 'bases 4 to 9',
+        });
+        const secondText = textOf(second.result);
+        expect(secondText).toContain('## 11. A010345:');
+        expect(secondText).toContain('## 20. A010354:');
+        expect(secondText).toContain('**Note:** `bases 4 to 9`');
+
+        // Past-the-end start counts expanded rows too.
+        const past = await crossRefs(
+          { aNumber: 'A005188', start: 20 },
+          record(recordWith({ number: 5188, xref })),
+        );
+        expect(structured(past.result)).toMatchObject({ totalCount: 20, shown: 0 });
+        expect(structured(past.result).notice).toBe(
+          'This entry names 20 other A-numbers; start 20 is past the last of them. Call again with start 10.',
+        );
+      });
+
+      it('expands compact hyphen, en-dash, em-dash, dot, and comma-ellipsis joiners', async () => {
+        // A000043 compact hyphen A057951-A057958
+        const hyphen = await expandPage('A000043', ['Cf. A057951-A057958.'], {
+          expectedBatch: Array.from({ length: 8 }, (_, i) => aNum(57_951 + i)),
+        });
+        expect(related(hyphen.result).map((row) => row.aNumber)).toEqual([
+          'A057951',
+          'A057952',
+          'A057953',
+          'A057954',
+          'A057955',
+          'A057956',
+          'A057957',
+          'A057958',
+        ]);
+
+        // En-dash, em-dash, .., ..., , ..., , and case-insensitive word joiners
+        const mixed = await expandPage(
+          'A000045',
+          [
+            'Cf. A100001\u2013A100003, A100010 \u2014 A100012, A100020..A100022.',
+            'Also A100030 ... A100032, A100040, ..., A100042, A100050 TO A100052.',
+            'Plus A100060 Through A100062 and A100070 THRU A100072.',
+          ],
+          {
+            start: 0,
+            expectedBatch: [
+              'A100001',
+              'A100002',
+              'A100003',
+              'A100010',
+              'A100011',
+              'A100012',
+              'A100020',
+              'A100021',
+              'A100022',
+              'A100030',
+            ],
+          },
+        );
+        expect(structured(mixed.result).totalCount).toBe(24);
+        expect(related(mixed.result).map((row) => row.aNumber)).toEqual([
+          'A100001',
+          'A100002',
+          'A100003',
+          'A100010',
+          'A100011',
+          'A100012',
+          'A100020',
+          'A100021',
+          'A100022',
+          'A100030',
+        ]);
+      });
+
+      it('expands optional parenthetical before joiner and keeps notes on written ends only (A010570, A007908, A026741)', async () => {
+        // A010570: A010567 (d=3) - A010569 (d=5)
+        const a010570 = await expandPage('A010570', ['Cf. A010567 (d=3) - A010569 (d=5).'], {
+          expectedBatch: ['A010567', 'A010568', 'A010569'],
+        });
+        expect(related(a010570.result).map((r) => [r.aNumber, r.note])).toEqual([
+          ['A010567', 'd=3'],
+          ['A010568', undefined],
+          ['A010569', 'd=5'],
+        ]);
+
+        // A007908: A262571 (leave out 1) through A262582 (leave out 12)
+        const a007908First = await expandPage(
+          'A007908',
+          ['We get sequences A262571 (leave out 1) through A262582 (leave out 12), etc.'],
+          { start: 0, expectedBatch: Array.from({ length: 10 }, (_, i) => aNum(262_571 + i)) },
+        );
+        expect(structured(a007908First.result).totalCount).toBe(12);
+        expect(related(a007908First.result)[0]?.note).toBe('leave out 1');
+        expect(related(a007908First.result)[1]?.note).toBeUndefined();
+
+        const a007908Second = await expandPage(
+          'A007908',
+          ['We get sequences A262571 (leave out 1) through A262582 (leave out 12), etc.'],
+          { start: 10, expectedBatch: ['A262581', 'A262582'] },
+        );
+        expect(related(a007908Second.result).map((r) => [r.aNumber, r.note])).toEqual([
+          ['A262581', undefined],
+          ['A262582', 'leave out 12'],
+        ]);
+
+        // A026741: thru ranges
+        const a026741 = await expandPage(
+          'A026741',
+          ['See also A106608 thru A106612 (k = 7 thru 11), A051724 (k = 12).'],
+          { expectedBatch: ['A106608', 'A106609', 'A106610', 'A106611', 'A106612', 'A051724'] },
+        );
+        expect(related(a026741.result).map((r) => [r.aNumber, r.note])).toEqual([
+          ['A106608', undefined],
+          ['A106609', undefined],
+          ['A106610', undefined],
+          ['A106611', undefined],
+          ['A106612', 'k = 7 thru 11'],
+          ['A051724', 'k = 12'],
+        ]);
+      });
+
+      it('excludes self on insert (never before pairing): interior (A093253, A332113), start, and end', async () => {
+        // A093253 interior self in A093212, ..., A093299 (88 total: A093211 + A093212..A093299 minus A093253)
+        const a093253 = await expandPage('A093253', ['Cf. A093211, A093212, ..., A093299.'], {
+          start: 40,
+          expectedBatch: [
+            'A093251',
+            'A093252',
+            'A093254',
+            'A093255',
+            'A093256',
+            'A093257',
+            'A093258',
+            'A093259',
+            'A093260',
+            'A093261',
+          ],
+        });
+        expect(structured(a093253.result).totalCount).toBe(88);
+        expect(related(a093253.result).map((r) => r.aNumber)).toEqual([
+          'A093251',
+          'A093252',
+          'A093254',
+          'A093255',
+          'A093256',
+          'A093257',
+          'A093258',
+          'A093259',
+          'A093260',
+          'A093261',
+        ]);
+
+        // A332113 interior self in A332112 .. A332119 (and constant-step A332123 .. A332193 expands by 1)
+        const a332113 = await expandPage(
+          'A332113',
+          [
+            'Cf. A332123 .. A332193 (variants with different repeated digit 2, ..., 9).',
+            'Cf. A332112 .. A332119 (variants with different middle digit 2, ..., 9).',
+          ],
+          {
+            start: 70,
+            expectedBatch: [
+              'A332193',
+              'A332112',
+              'A332114',
+              'A332115',
+              'A332116',
+              'A332117',
+              'A332118',
+              'A332119',
+            ],
+          },
+        );
+        expect(structured(a332113.result).totalCount).toBe(78);
+        expect(related(a332113.result).map((r) => [r.aNumber, r.lineIndex, r.note])).toEqual([
+          ['A332193', 0, 'variants with different repeated digit 2, ..., 9'],
+          ['A332112', 1, undefined],
+          ['A332114', 1, undefined],
+          ['A332115', 1, undefined],
+          ['A332116', 1, undefined],
+          ['A332117', 1, undefined],
+          ['A332118', 1, undefined],
+          ['A332119', 1, 'variants with different middle digit 2, ..., 9'],
+        ]);
+
+        // Self as start endpoint (with and without parenthetical before joiner)
+        const selfStart = await expandPage('A010567', ['Cf. A010567 (d=3) - A010570 (d=6).'], {
+          expectedBatch: ['A010568', 'A010569', 'A010570'],
+        });
+        expect(related(selfStart.result).map((r) => [r.aNumber, r.note])).toEqual([
+          ['A010568', undefined],
+          ['A010569', undefined],
+          ['A010570', 'd=6'],
+        ]);
+
+        // Self as end endpoint
+        const selfEnd = await expandPage('A010570', ['Cf. A010567 (d=3) to A010570 (d=6).'], {
+          expectedBatch: ['A010567', 'A010568', 'A010569'],
+        });
+        expect(related(selfEnd.result).map((r) => [r.aNumber, r.note])).toEqual([
+          ['A010567', 'd=3'],
+          ['A010568', undefined],
+          ['A010569', undefined],
+        ]);
+      });
+
+      it('expands exact span 200 and 6-to-7-digit crossover (A999999 .. A1000001)', async () => {
+        const span200 = await expandPage('A000045', ['Cf. A100000 - A100200.'], {
+          start: 0,
+          expectedBatch: Array.from({ length: 10 }, (_, i) => aNum(100_000 + i)),
+        });
+        expect(structured(span200.result).totalCount).toBe(201);
+
+        const crossover = await expandPage('A000045', ['Cf. A999999 .. A1000001.'], {
+          expectedBatch: ['A999999', 'A1000000', 'A1000001'],
+        });
+        expect(related(crossover.result).map((r) => r.aNumber)).toEqual([
+          'A999999',
+          'A1000000',
+          'A1000001',
+        ]);
+      });
+
+      it('dedupes preserving first-seen lineIndex and separate-mention note in either order', async () => {
+        // Explicit mention before range
+        const before = await expandPage(
+          'A000045',
+          ['Cf. A020137 (earlier note).', 'Cf. A020136-A020139 (range end).'],
+          { expectedBatch: ['A020137', 'A020136', 'A020138', 'A020139'] },
+        );
+        expect(related(before.result).map((r) => [r.aNumber, r.lineIndex, r.note])).toEqual([
+          ['A020137', 0, 'earlier note'],
+          ['A020136', 1, undefined],
+          ['A020138', 1, undefined],
+          ['A020139', 1, 'range end'],
+        ]);
+
+        // Explicit mention after range (preserves lineIndex 0, adopts note from line 1)
+        const after = await expandPage(
+          'A000045',
+          ['Cf. A020136-A020139 (range end).', 'See A020137 (later note).'],
+          { expectedBatch: ['A020136', 'A020137', 'A020138', 'A020139'] },
+        );
+        expect(related(after.result).map((r) => [r.aNumber, r.lineIndex, r.note])).toEqual([
+          ['A020136', 0, undefined],
+          ['A020137', 0, 'later note'],
+          ['A020138', 0, undefined],
+          ['A020139', 0, 'range end'],
+        ]);
+      });
+
+      it('honors both sides of the arg guard and dash guard', async () => {
+        // Arg guard: no-space (n)/(k)/(m,n) blocks on either endpoint; (=), space, word char, other letter expand
+        const argBlocked = await expandPage(
+          'A000045',
+          [
+            'Cf. A100001(n) to A100004, A100010 to A100013(n+1), A100020(k) - A100023, A100030 .. A100033(m,n).',
+          ],
+          {
+            expectedBatch: [
+              'A100001',
+              'A100004',
+              'A100010',
+              'A100013',
+              'A100020',
+              'A100023',
+              'A100030',
+              'A100033',
+            ],
+          },
+        );
+        expect(related(argBlocked.result).map((r) => r.aNumber)).toEqual([
+          'A100001',
+          'A100004',
+          'A100010',
+          'A100013',
+          'A100020',
+          'A100023',
+          'A100030',
+          'A100033',
+        ]);
+
+        const argAllowed = await expandPage(
+          'A000045',
+          ['Cf. A100001(n=1) to A100003(n=3), A100010 (n) - A100012, A100020(name) .. A100022.'],
+          {
+            expectedBatch: [
+              'A100001',
+              'A100002',
+              'A100003',
+              'A100010',
+              'A100011',
+              'A100012',
+              'A100020',
+              'A100021',
+              'A100022',
+            ],
+          },
+        );
+        expect(related(argAllowed.result).map((r) => r.aNumber)).toEqual([
+          'A100001',
+          'A100002',
+          'A100003',
+          'A100010',
+          'A100011',
+          'A100012',
+          'A100020',
+          'A100021',
+          'A100022',
+        ]);
+
+        // Dash guard applies only to dashes, not to .. or word joiners; trailing note + author dash still expands
+        const dashOtherSide = await expandPage(
+          'A000045',
+          [
+            'A100001 .. A100003 = family; (A100010 - A100012); A100020 (a) - A100022 (c) - _Author_, 2026.',
+          ],
+          {
+            expectedBatch: [
+              'A100001',
+              'A100002',
+              'A100003',
+              'A100010',
+              'A100011',
+              'A100012',
+              'A100020',
+              'A100021',
+              'A100022',
+            ],
+          },
+        );
+        expect(related(dashOtherSide.result).map((r) => r.aNumber)).toEqual([
+          'A100001',
+          'A100002',
+          'A100003',
+          'A100010',
+          'A100011',
+          'A100012',
+          'A100020',
+          'A100021',
+          'A100022',
+        ]);
+      });
+
+      it('describes range expansion in the tool description and totalCount enrichment', () => {
+        expect(oeisGetCrossRefs.description).toMatch(/range/i);
+        expect(oeisGetCrossRefs.description).toContain('200');
+        expect(oeisGetCrossRefs.enrichment?.totalCount?.description).toMatch(/range/i);
+      });
+
+      describe('outgoingRefs exhaustive boundaries, guards, dedupe, and combinations', () => {
+        it('enforces exact span boundaries (1, 2, 200, 201), equal, and descending', () => {
+          expect(outgoingRefs('A000045', ['Cf. A100000 - A100001.'])).toEqual([
+            { aNumber: 'A100000', lineIndex: 0, fromRange: false },
+            { aNumber: 'A100001', lineIndex: 0, fromRange: false },
+          ]);
+
+          expect(outgoingRefs('A000045', ['Cf. A100000 - A100002.'])).toEqual([
+            { aNumber: 'A100000', lineIndex: 0, fromRange: false },
+            { aNumber: 'A100001', lineIndex: 0, fromRange: true },
+            { aNumber: 'A100002', lineIndex: 0, fromRange: false },
+          ]);
+
+          const span200 = outgoingRefs('A000045', ['Cf. A100000 - A100200.']);
+          expect(span200).toHaveLength(201);
+          expect(span200[0]).toEqual({ aNumber: 'A100000', lineIndex: 0, fromRange: false });
+          expect(span200[1]).toEqual({ aNumber: 'A100001', lineIndex: 0, fromRange: true });
+          expect(span200[199]).toEqual({ aNumber: 'A100199', lineIndex: 0, fromRange: true });
+          expect(span200[200]).toEqual({ aNumber: 'A100200', lineIndex: 0, fromRange: false });
+
+          const span201 = outgoingRefs('A000045', ['Cf. A100000 - A100201.']);
+          expect(span201).toEqual([
+            { aNumber: 'A100000', lineIndex: 0, fromRange: false },
+            { aNumber: 'A100201', lineIndex: 0, fromRange: false },
+          ]);
+
+          expect(outgoingRefs('A000045', ['Cf. A100005 .. A100005.'])).toEqual([
+            { aNumber: 'A100005', lineIndex: 0, fromRange: false },
+          ]);
+          expect(outgoingRefs('A000045', ['Cf. A100005 .. A100001.'])).toEqual([
+            { aNumber: 'A100005', lineIndex: 0, fromRange: false },
+            { aNumber: 'A100001', lineIndex: 0, fromRange: false },
+          ]);
+        });
+
+        it('handles 6-to-7-digit crossover including self at A1000000', () => {
+          expect(
+            outgoingRefs('A000045', ['Cf. A999998 - A1000002.']).map((r) => r.aNumber),
+          ).toEqual(['A999998', 'A999999', 'A1000000', 'A1000001', 'A1000002']);
+
+          expect(
+            outgoingRefs('A1000000', ['Cf. A999999 .. A1000001.']).map((r) => r.aNumber),
+          ).toEqual(['A999999', 'A1000001']);
+        });
+
+        it('blocks dash expansion across -, en-dash, and em-dash for every arithmetic operator before or after', () => {
+          const ops = ['=', '+', '-', '*', '/', '^', '<', '>'];
+          const dashes = ['-', '\u2013', '\u2014'];
+          for (const dash of dashes) {
+            for (const op of ops) {
+              // Operator immediately or space-separated before first end
+              expect(
+                outgoingRefs('A000045', [`x${op}A100001 ${dash} A100004`]).map((r) => r.aNumber),
+                `before tight ${op} ${dash}`,
+              ).toEqual(['A100001', 'A100004']);
+              expect(
+                outgoingRefs('A000045', [`x ${op} A100001 ${dash} A100004`]).map((r) => r.aNumber),
+                `before spaced ${op} ${dash}`,
+              ).toEqual(['A100001', 'A100004']);
+              // Operator immediately or space-separated after second end
+              expect(
+                outgoingRefs('A000045', [`A100001 ${dash} A100004${op}1`]).map((r) => r.aNumber),
+                `after tight ${op} ${dash}`,
+              ).toEqual(['A100001', 'A100004']);
+              expect(
+                outgoingRefs('A000045', [`A100001 ${dash} A100004 ${op} 1`]).map((r) => r.aNumber),
+                `after spaced ${op} ${dash}`,
+              ).toEqual(['A100001', 'A100004']);
+            }
+            // Non-operator boundaries still expand (start/end of line, parens, comma, period)
+            expect(
+              outgoingRefs('A000045', [`A100001${dash}A100003`]).map((r) => r.aNumber),
+              `bare ${dash}`,
+            ).toEqual(['A100001', 'A100002', 'A100003']);
+          }
+          // Non-dash joiners are NOT blocked by adjacent operators
+          for (const joiner of [' .. ', ' ... ', ', ..., ', ' to ', ' through ', ' thru ']) {
+            expect(
+              outgoingRefs('A000045', [`2*A100001${joiner}A100003 = x`]).map((r) => r.aNumber),
+              `non-dash ${joiner}`,
+            ).toEqual(['A100001', 'A100002', 'A100003']);
+          }
+        });
+
+        it('applies the arg guard on either endpoint (self included) and allows non-arg parens', () => {
+          // Guarded forms (first only, second only, self endpoint)
+          for (const line of [
+            'A100001(n) to A100004',
+            'A100001(n-1) - A100004',
+            'A100001(k) .. A100004',
+            'A100001(m,n) through A100004',
+            'A100001 to A100004(n)',
+            'A100001 - A100004(k+1)',
+            'A100001 thru A100004(m)',
+          ]) {
+            expect(
+              outgoingRefs('A000045', [line]).map((r) => r.aNumber),
+              line,
+            ).toEqual(['A100001', 'A100004']);
+          }
+          // Self as guarded start endpoint must still block expansion
+          expect(outgoingRefs('A100001', ['A100001(n) to A100004']).map((r) => r.aNumber)).toEqual([
+            'A100004',
+          ]);
+
+          // Allowed forms on the other side of the guard
+          for (const line of [
+            'A100001(d=3) - A100003(d=5)',
+            'A100001(n=1) to A100003(n=3)',
+            'A100001(n (a=1)) to A100003',
+            'A100001 (n) to A100003',
+            'A100001(name) to A100003',
+            'A100001(mod 2) - A100003',
+            'A100001(k2) .. A100003',
+            'A100001(n_1) .. A100003',
+            'A100001(x) to A100003',
+            'A100001() to A100003',
+          ]) {
+            expect(
+              outgoingRefs('A000045', [line]).map((r) => r.aNumber),
+              line,
+            ).toEqual(['A100001', 'A100002', 'A100003']);
+          }
+        });
+
+        it('handles chained, overlapping, repeated, nested-paren, unclosed-paren, tab, and newline combinations', () => {
+          // Chained ranges on one line
+          expect(
+            outgoingRefs('A000045', ['Cf. A100001 - A100003, A100005 to A100007.']).map(
+              (r) => r.aNumber,
+            ),
+          ).toEqual(['A100001', 'A100002', 'A100003', 'A100005', 'A100006', 'A100007']);
+
+          // Overlapping ranges with note on interior turned endpoint
+          expect(
+            outgoingRefs('A000045', ['Cf. A100001 - A100004, A100003 (mid) - A100006.']),
+          ).toEqual([
+            { aNumber: 'A100001', lineIndex: 0, fromRange: false },
+            { aNumber: 'A100002', lineIndex: 0, fromRange: true },
+            { aNumber: 'A100003', lineIndex: 0, note: 'mid', fromRange: false },
+            { aNumber: 'A100004', lineIndex: 0, fromRange: false },
+            { aNumber: 'A100005', lineIndex: 0, fromRange: true },
+            { aNumber: 'A100006', lineIndex: 0, fromRange: false },
+          ]);
+
+          // Repeated identical ranges across lines keep first-seen lineIndex
+          expect(
+            outgoingRefs('A000045', ['Cf. A100001 - A100003.', 'See A100001 - A100003.']),
+          ).toEqual([
+            { aNumber: 'A100001', lineIndex: 0, fromRange: false },
+            { aNumber: 'A100002', lineIndex: 0, fromRange: true },
+            { aNumber: 'A100003', lineIndex: 0, fromRange: false },
+          ]);
+
+          // Same-line dedupe in both orders (explicit before vs after range)
+          expect(
+            outgoingRefs('A000045', ['Cf. A100002 (before), A100001 - A100003 (end).']),
+          ).toEqual([
+            { aNumber: 'A100002', lineIndex: 0, note: 'before', fromRange: false },
+            { aNumber: 'A100001', lineIndex: 0, fromRange: false },
+            { aNumber: 'A100003', lineIndex: 0, note: 'end', fromRange: false },
+          ]);
+          expect(
+            outgoingRefs('A000045', ['Cf. A100001 - A100003 (end), A100002 (after).']),
+          ).toEqual([
+            { aNumber: 'A100001', lineIndex: 0, fromRange: false },
+            { aNumber: 'A100002', lineIndex: 0, note: 'after', fromRange: false },
+            { aNumber: 'A100003', lineIndex: 0, note: 'end', fromRange: false },
+          ]);
+
+          // Nested balanced paren before joiner expands; unclosed paren before joiner does not
+          expect(outgoingRefs('A000045', ['Cf. A100001 (d=3 (even)) - A100003 (d=5).'])).toEqual([
+            { aNumber: 'A100001', lineIndex: 0, note: 'd=3 (even)', fromRange: false },
+            { aNumber: 'A100002', lineIndex: 0, fromRange: true },
+            { aNumber: 'A100003', lineIndex: 0, note: 'd=5', fromRange: false },
+          ]);
+          expect(outgoingRefs('A000045', ['Cf. A100001 (unclosed - A100003.'])).toEqual([
+            { aNumber: 'A100001', lineIndex: 0, fromRange: false },
+            { aNumber: 'A100003', lineIndex: 0, fromRange: false },
+          ]);
+
+          // Horizontal tabs separate word joiners; newlines do not join across lines
+          expect(outgoingRefs('A000045', ['A100001\tto\tA100003']).map((r) => r.aNumber)).toEqual([
+            'A100001',
+            'A100002',
+            'A100003',
+          ]);
+          expect(outgoingRefs('A000045', ['A100001\nto\nA100003']).map((r) => r.aNumber)).toEqual([
+            'A100001',
+            'A100003',
+          ]);
+          expect(outgoingRefs('A000045', ['A100001\n- A100003']).map((r) => r.aNumber)).toEqual([
+            'A100001',
+            'A100003',
+          ]);
+        });
+
+        it('matches live captured A001567 dedupe and A002865 / A000930 / A026741 ranges', () => {
+          // A001567: A020137 on line 0 is deduped when A020136-A020228 expands on line 2 (total 105)
+          const a001567 = outgoingRefs('A001567', [
+            'Cf. A002997, A005382, A020137, A052155, A083737, A084653, A153508.',
+            'Cf. A001220 = Wieferich primes p: p^2 divides 2^(p-1) - 1.',
+            'Cf. A005935, A005936, A005937, A005938, A005939, A020136-A020228 (pseudoprimes to bases 3 through 100).',
+          ]);
+          expect(a001567).toHaveLength(105);
+          expect(a001567[2]).toEqual({ aNumber: 'A020137', lineIndex: 0, fromRange: false });
+          expect(a001567.at(-1)).toEqual({
+            aNumber: 'A020228',
+            lineIndex: 2,
+            note: 'pseudoprimes to bases 3 through 100',
+            fromRange: false,
+          });
+
+          // A002865 line 10: A185325 - A185329 (m = 5 through 9)
+          expect(
+            outgoingRefs('A002865', [
+              'Number of partitions of n into parts >= m: A008483 (m = 3), A008484 (m = 4), A185325 - A185329 (m = 5 through 9).',
+            ]).map((r) => [r.aNumber, r.note]),
+          ).toEqual([
+            ['A008483', 'm = 3'],
+            ['A008484', 'm = 4'],
+            ['A185325', undefined],
+            ['A185326', undefined],
+            ['A185327', undefined],
+            ['A185328', undefined],
+            ['A185329', 'm = 5 through 9'],
+          ]);
+
+          // A000930 line 0: A017898 - A017904
+          expect(
+            outgoingRefs('A000930', [
+              'For Lamé sequences of orders 1 through 9 see A000045, this sequence, and A017898 - A017904.',
+            ]).map((r) => r.aNumber),
+          ).toEqual([
+            'A000045',
+            'A017898',
+            'A017899',
+            'A017900',
+            'A017901',
+            'A017902',
+            'A017903',
+            'A017904',
+          ]);
+
+          // A026741 line 1: two thru ranges
+          expect(
+            outgoingRefs('A026741', [
+              'See also A106608 thru A106612 (k = 7 thru 11), A051724 (k = 12), A106614 thru A106621 (k = 13 thru 20).',
+            ]).map((r) => r.aNumber),
+          ).toEqual([
+            'A106608',
+            'A106609',
+            'A106610',
+            'A106611',
+            'A106612',
+            'A051724',
+            'A106614',
+            'A106615',
+            'A106616',
+            'A106617',
+            'A106618',
+            'A106619',
+            'A106620',
+            'A106621',
+          ]);
+        });
+      });
+
+      describe('linear-time adversarial inputs', () => {
+        const MIB = 1024 * 1024;
+
+        interface TimingCase {
+          assertOutput: (refs: ReturnType<typeof outgoingRefs>, line: string) => void;
+          build: (chars: number) => string;
+          from: number;
+          name: string;
+        }
+
+        /**
+         * Measures `outgoingRefs` across a 64× size span, timing the baseline size beside each
+         * larger size in every sample so host-load changes hit both equally, and checks exact
+         * output at every size.
+         */
+        function expectLinearOutgoing(tc: TimingCase) {
+          const REPEAT = 5;
+          const SAMPLES = 3;
+          const baseLine = tc.build(tc.from);
+          tc.assertOutput(outgoingRefs('A000045', [baseLine]), baseLine);
+
+          const ratios: number[] = [];
+          for (let chars = tc.from * 2; chars <= tc.from * 64; chars *= 2) {
+            const largeLine = tc.build(chars);
+            tc.assertOutput(outgoingRefs('A000045', [largeLine]), largeLine);
+            let bestBase = Number.POSITIVE_INFINITY;
+            let bestLarge = Number.POSITIVE_INFINITY;
+            for (let s = 0; s < SAMPLES; s++) {
+              const baseMs = cpuMs(() => {
+                for (let r = 0; r < REPEAT; r++) outgoingRefs('A000045', [baseLine]);
+              });
+              const largeMs = cpuMs(() => {
+                for (let r = 0; r < REPEAT; r++) outgoingRefs('A000045', [largeLine]);
+              });
+              if (baseMs < bestBase) bestBase = baseMs;
+              if (largeMs < bestLarge) bestLarge = largeMs;
+            }
+            expect(bestLarge, `${tc.name} at ${chars} chars`).toBeLessThan(1_000);
+            ratios.push(bestLarge / Math.max(bestBase, 0.001));
+          }
+          expect(ratios.at(-1) ?? Number.NaN, `${tc.name} 64x ratio`).toBeLessThan(256);
+        }
+
+        const CASES: TimingCase[] = [
+          {
+            name: 'plain digit run (64x span to 320k)',
+            from: 5_000,
+            build: (chars) => '9'.repeat(chars),
+            assertOutput: (refs) => expect(refs).toEqual([]),
+          },
+          {
+            name: 'repeated unclosed parens after A-number',
+            from: 1_000,
+            build: (chars) => 'A000001 ('.repeat(Math.floor(chars / 9)),
+            assertOutput: (refs) =>
+              expect(refs).toEqual([{ aNumber: 'A000001', lineIndex: 0, fromRange: false }]),
+          },
+          {
+            name: 'nested parens on repeated mentions',
+            from: 1_000,
+            build: (chars) => {
+              const n = Math.floor(chars / 10);
+              return `${'A000001 ('.repeat(n)}${')'.repeat(n)}`;
+            },
+            assertOutput: (refs, line) => {
+              expect(refs).toHaveLength(1);
+              expect(refs[0]).toEqual({
+                aNumber: 'A000001',
+                lineIndex: 0,
+                note: line.slice(9, line.length - 1),
+                fromRange: false,
+              });
+            },
+          },
+          {
+            name: 'nested arg parens on repeated dash pairs',
+            from: 1_000,
+            build: (chars) => {
+              const n = Math.floor(chars / 21);
+              return `${'A000001 - A000003(n '.repeat(n)}${')'.repeat(n)}`;
+            },
+            assertOutput: (refs, line) => {
+              expect(refs).toEqual([
+                { aNumber: 'A000001', lineIndex: 0, fromRange: false },
+                {
+                  aNumber: 'A000003',
+                  lineIndex: 0,
+                  note: line.slice(18, line.length - 1).trim(),
+                  fromRange: false,
+                },
+              ]);
+            },
+          },
+          {
+            name: 'long dash run between A-numbers',
+            from: 1_000,
+            build: (chars) => `A000001${'-'.repeat(chars)}A000003`,
+            assertOutput: (refs) =>
+              expect(refs).toEqual([
+                { aNumber: 'A000001', lineIndex: 0, fromRange: false },
+                { aNumber: 'A000003', lineIndex: 0, fromRange: false },
+              ]),
+          },
+          {
+            name: 'long dot run between A-numbers',
+            from: 1_000,
+            build: (chars) => `A000001${'.'.repeat(chars)}A000003`,
+            assertOutput: (refs) =>
+              expect(refs).toEqual([
+                { aNumber: 'A000001', lineIndex: 0, fromRange: false },
+                { aNumber: 'A000003', lineIndex: 0, fromRange: false },
+              ]),
+          },
+          {
+            name: 'repeated dash-separated mentions',
+            from: 1_000,
+            build: (chars) => 'A000001 - '.repeat(Math.floor(chars / 10)),
+            assertOutput: (refs) =>
+              expect(refs).toEqual([{ aNumber: 'A000001', lineIndex: 0, fromRange: false }]),
+          },
+          {
+            name: 'repeated max-span ranges',
+            from: 1_000,
+            build: (chars) => 'A000001-A000201 '.repeat(Math.floor(chars / 16)),
+            assertOutput: (refs) => {
+              // 201 entries in A000001..A000201 minus self A000045
+              expect(refs).toHaveLength(200);
+              expect(refs[0]).toEqual({ aNumber: 'A000001', lineIndex: 0, fromRange: false });
+              expect(refs[1]).toEqual({ aNumber: 'A000002', lineIndex: 0, fromRange: true });
+              expect(refs[199]).toEqual({ aNumber: 'A000201', lineIndex: 0, fromRange: false });
+              expect(refs.some((r) => r.aNumber === 'A000045')).toBe(false);
+            },
+          },
+          {
+            name: 'one long line before a line break',
+            from: 1_000,
+            build: (chars) => `${'A000001 - '.repeat(Math.floor(chars / 10))}\ny`,
+            assertOutput: (refs) =>
+              expect(refs).toEqual([{ aNumber: 'A000001', lineIndex: 0, fromRange: false }]),
+          },
+          {
+            name: 'CRLF runs interleaved with spaces between A-numbers',
+            from: 1_000,
+            build: (chars) => `A000001${'  \r\n'.repeat(Math.floor(chars / 4))}A000003`,
+            assertOutput: (refs) =>
+              expect(refs).toEqual([
+                { aNumber: 'A000001', lineIndex: 0, fromRange: false },
+                { aNumber: 'A000003', lineIndex: 0, fromRange: false },
+              ]),
+          },
+        ];
+
+        it.each(CASES)('scales linearly over 64x span for $name', { timeout: 0 }, (tc) => {
+          expectLinearOutgoing(tc);
+        });
+
+        it.each(CASES)(
+          'finishes 1 MiB of $name under 1,000 ms CPU with exact output',
+          { timeout: 0 },
+          (tc) => {
+            const line = tc.build(MIB);
+            let refs: ReturnType<typeof outgoingRefs> = [];
+            expect(cpuMs(() => (refs = outgoingRefs('A000045', [line])))).toBeLessThan(1_000);
+            tc.assertOutput(refs, line);
+          },
+        );
+      });
+    });
+
     describe('unsafe hrefs', () => {
       const unsafeLinks = [
         '<a href="javascript:alert(1)">Evil</a>',
@@ -736,6 +1706,56 @@ describe('oeis_get_cross_refs', () => {
         );
       });
 
+      it('stops at start 100 and notes lines does not name range interiors when rows past 110 are range-expanded', async () => {
+        const { result } = await crossRefs(
+          { aNumber: 'A45', start: 100 },
+          record(withXref(['Cf. A100001 - A100120.'])),
+          page(batchOf(101, 10)),
+        );
+        expect(related(result)).toHaveLength(10);
+        expect(structured(result)).toMatchObject({
+          start: 100,
+          truncated: true,
+          shown: 10,
+          totalCount: 120,
+        });
+        expect(structured(result)).not.toHaveProperty('nextStart');
+        expect(structured(result).notice).toBe(
+          'Only the first 110 of 120 related A-numbers can be paged here; lines shows the cross-reference lines verbatim but does not name range interiors individually.',
+        );
+        expect(textOf(result)).toContain('does not name range interiors individually');
+      });
+
+      it('keeps the plain >110 notice when ranges only fall within the first 110 rows or tail rows are also named directly', async () => {
+        // Range in rows 0..9, then 110 directly named rows -> rows past 110 are all directly named.
+        const directTail = Array.from({ length: 110 }, (_, i) => aNum(200_001 + i));
+        const { result } = await crossRefs(
+          { aNumber: 'A45', start: 100 },
+          record(withXref(['Cf. A100001 - A100010.', `Cf. ${directTail.join(', ')}.`])),
+          page(batchPage(...directTail.slice(90, 100))),
+        );
+        expect(structured(result)).toMatchObject({ totalCount: 120, shown: 10, truncated: true });
+        expect(structured(result).notice).toBe(
+          'Only the first 110 of 120 related A-numbers can be paged here; lines names the rest.',
+        );
+
+        // Range spans rows 0..119, but rows 110..119 are ALSO named directly on line 1 -> plain notice!
+        const rementionedTail = Array.from({ length: 10 }, (_, i) => aNum(100_111 + i));
+        const directAgain = await crossRefs(
+          { aNumber: 'A45', start: 100 },
+          record(withXref(['Cf. A100001 - A100120.', `See also ${rementionedTail.join(', ')}.`])),
+          page(batchOf(101, 10)),
+        );
+        expect(structured(directAgain.result)).toMatchObject({
+          totalCount: 120,
+          shown: 10,
+          truncated: true,
+        });
+        expect(structured(directAgain.result).notice).toBe(
+          'Only the first 110 of 120 related A-numbers can be paged here; lines names the rest.',
+        );
+      });
+
       it('has no window notice when start 100 reaches the last A-number', async () => {
         const { result } = await crossRefs(
           { aNumber: 'A45', start: 100 },
@@ -963,7 +1983,7 @@ describe('oeis_get_cross_refs', () => {
         );
         expect(errorOf(result)).toMatchObject({
           code: JsonRpcErrorCode.RateLimited,
-          data: { retryAfter: '120' },
+          data: { retryAfter: 120 },
         });
         expect(calls).toHaveLength(1);
       });
@@ -1222,7 +2242,9 @@ describe('oeis_get_cross_refs', () => {
         );
         expect(result.isError).toBeUndefined();
         expect(related(result)).toEqual([]);
-        expect(structured(result).notice).toBe('No other OEIS entry mentions this A-number.');
+        expect(structured(result).notice).toBe(
+          'This A-number is reserved or recycled and has no published sequence yet. No other OEIS entry mentions this A-number.',
+        );
         expect(calls).toHaveLength(2);
       }
     });
@@ -1285,7 +2307,7 @@ describe('oeis_get_cross_refs', () => {
         expect(failed.isError).toBe(true);
         expect(errorOf(failed)).toMatchObject({
           code: JsonRpcErrorCode.RateLimited,
-          data: { reason: 'upstream_rate_limited', retryAfter: '120' },
+          data: { reason: 'upstream_rate_limited', retryAfter: 120 },
         });
         expect(calls).toHaveLength(2);
         // Retry hits the 1 h cached search page and makes only the getRecord call.
@@ -1392,7 +2414,7 @@ describe('oeis_get_cross_refs', () => {
       );
       expect(errorOf(limited.result)).toMatchObject({
         code: JsonRpcErrorCode.RateLimited,
-        data: { retryAfter: '120' },
+        data: { retryAfter: 120 },
       });
       vi.useFakeTimers();
       try {
@@ -1937,6 +2959,327 @@ describe('oeis_get_cross_refs', () => {
           '**Next page:** call again with start 10.',
         ].join('\n'),
       );
+    });
+  });
+
+  describe('lifecycle notice', () => {
+    const HOUR = 60 * 60 * 1000;
+    const incomingHitsPage = (aNumber: string, count = 2, total = count) =>
+      syntheticSearchPage({
+        count,
+        total,
+        query: `${aNumber.toLowerCase()} -id:${aNumber.toLowerCase()}`,
+      });
+
+    it('omits the lifecycle notice on a cold incoming search for a dead entry with hits without fetching the record', async () => {
+      const { calls, result } = await crossRefs(
+        { aNumber: 'A305309', direction: 'incoming' },
+        page(incomingHitsPage('A305309', 2, 2)),
+      );
+      expect(result.isError).toBeUndefined();
+      expect(calls).toHaveLength(1);
+      expect(new URL(calls[0]?.url ?? '').pathname).toBe('/search');
+      expect(structured(result).notice).toBeUndefined();
+      expect(textOf(result)).not.toContain('withdrawn');
+    });
+
+    it('omits the lifecycle notice on an incoming search with hits when a cached dead record is stale past 24 h', async () => {
+      const clock = { now: 1_800_000_000_000 };
+      const deadRecord = recordWith(
+        { number: 305309, keyword: 'dead', name: 'Duplicate of A085643.' },
+        fibonacciRecordJson,
+      );
+      const { calls, fetch } = scriptedFetch(
+        record(deadRecord),
+        page(incomingHitsPage('A305309', 2, 2)),
+      );
+      const service = new OeisService({ fetch, now: () => clock.now, pacer: immediatePacer() });
+      holder.service = service;
+      await service.getRecord('A305309', createMockContext());
+      clock.now += 25 * HOUR;
+
+      const result = await runToolContract(oeisGetCrossRefs, {
+        aNumber: 'A305309',
+        direction: 'incoming',
+      });
+      expect(result.isError).toBeUndefined();
+      expect(calls).toHaveLength(2);
+      expect(new URL(calls[1]?.url ?? '').pathname).toBe('/search');
+      expect(structured(result).notice).toBeUndefined();
+    });
+
+    it('adds no lifecycle notice on outgoing or cached incoming for ordinary or substring keywords', async () => {
+      for (const keyword of ['nonn,core', 'deadline,allocation']) {
+        const ordinary = recordWith(
+          { number: 45, keyword, xref: ['Cf. A000032.'] },
+          fibonacciRecordJson,
+        );
+        const { calls, service } = serviceOver(
+          record(ordinary),
+          page(batchPage('A000032')),
+          page(incomingHitsPage('A000045', 2, 2)),
+        );
+        holder.service = service;
+        const out = await runToolContract(oeisGetCrossRefs, { aNumber: 'A000045' });
+        expect(out.isError).toBeUndefined();
+        expect(structured(out).notice).toBeUndefined();
+
+        const inc = await runToolContract(oeisGetCrossRefs, {
+          aNumber: 'A000045',
+          direction: 'incoming',
+        });
+        expect(inc.isError).toBeUndefined();
+        expect(structured(inc).notice).toBeUndefined();
+        expect(calls).toHaveLength(3);
+      }
+    });
+
+    const DEAD_NOTICE =
+      'This entry is withdrawn (keyword dead); its name gives the reason and usually the replacement A-number — pass that to oeis_get_sequence.';
+    const RESERVED_NOTICE =
+      'This A-number is reserved or recycled and has no published sequence yet.';
+
+    it('prepends the dead notice on outgoing single-page, empty, paginated, >110 range-expanded, and degraded pages', async () => {
+      // Single page resolved (A305309 shape).
+      const single = await crossRefs(
+        { aNumber: 'A305309' },
+        record(
+          recordWith(
+            {
+              number: 305309,
+              keyword: 'dead',
+              name: 'Duplicate of A085643.',
+              xref: ['Cf. A000041, A085643.'],
+            },
+            fibonacciRecordJson,
+          ),
+        ),
+        page(batchPage('A000041', 'A085643')),
+      );
+      expect(single.result.isError).toBeUndefined();
+      expect(single.calls).toHaveLength(2);
+      expect(structured(single.result)).toMatchObject({
+        truncated: false,
+        shown: 2,
+        notice: DEAD_NOTICE,
+      });
+      expect(textOf(single.result)).toContain(DEAD_NOTICE);
+
+      // Empty outgoing xrefs.
+      const empty = await crossRefs(
+        { aNumber: 'A305309' },
+        record(recordWith({ number: 305309, keyword: 'dead', xref: [] }, fibonacciRecordJson)),
+      );
+      expect(empty.result.isError).toBeUndefined();
+      expect(empty.calls).toHaveLength(1);
+      const expectedEmpty = `${DEAD_NOTICE} This entry names no other A-numbers in its cross-reference lines; try direction incoming.`;
+      expect(structured(empty.result).notice).toBe(expectedEmpty);
+      expect(textOf(empty.result)).toContain(expectedEmpty);
+
+      // Paginated outgoing (>10 refs).
+      const paged = await crossRefs(
+        { aNumber: 'A305309' },
+        record(recordWith({ number: 305309, keyword: 'dead' }, withManyRefs(12))),
+        page(batchOf(1, 10)),
+      );
+      expect(paged.result.isError).toBeUndefined();
+      const expectedPaged = `${DEAD_NOTICE} Showing 1-10 of 12; call again with start 10 for the next page.`;
+      expect(structured(paged.result)).toMatchObject({
+        truncated: true,
+        shown: 10,
+        nextStart: 10,
+        notice: expectedPaged,
+      });
+      expect(textOf(paged.result)).toContain(expectedPaged);
+
+      // >110 range-expanded outgoing at start 100.
+      const overWindow = await crossRefs(
+        { aNumber: 'A305309', start: 100 },
+        record(
+          recordWith(
+            { number: 305309, keyword: 'dead', xref: ['Cf. A100001 - A100120.'] },
+            fibonacciRecordJson,
+          ),
+        ),
+        page(batchOf(101, 10)),
+      );
+      expect(overWindow.result.isError).toBeUndefined();
+      const expectedOverWindow = `${DEAD_NOTICE} Only the first 110 of 120 related A-numbers can be paged here; lines shows the cross-reference lines verbatim but does not name range interiors individually.`;
+      expect(structured(overWindow.result)).toMatchObject({
+        truncated: true,
+        shown: 10,
+        notice: expectedOverWindow,
+      });
+      expect(textOf(overWindow.result)).toContain(expectedOverWindow);
+
+      // Degraded name batch on paginated outgoing: lifecycle first, then degraded, then paging.
+      const degraded = await crossRefs(
+        { aNumber: 'A305309' },
+        record(recordWith({ number: 305309, keyword: 'dead' }, withManyRefs(12))),
+        res('rate limited', { status: 429, headers: { 'retry-after': '120' } }),
+      );
+      expect(degraded.result.isError).toBeUndefined();
+      const degradedNotice = structured(degraded.result).notice as string;
+      expect(
+        degradedNotice.startsWith(
+          `${DEAD_NOTICE} Names and terms for these A-numbers could not be fetched`,
+        ),
+      ).toBe(true);
+      expect(degradedNotice).toContain(
+        'Showing 1-10 of 12; call again with start 10 for the next page.',
+      );
+      expect(textOf(degraded.result)).toContain(degradedNotice);
+    });
+
+    it.each([
+      ['allocated', RESERVED_NOTICE],
+      ['recycled', RESERVED_NOTICE],
+      ['allocated,dead', DEAD_NOTICE],
+    ])(
+      'prepends the lifecycle notice on outgoing cross-refs for keyword %s',
+      async (keyword, expectedNotice) => {
+        const { calls, result } = await crossRefs(
+          { aNumber: 'A397217' },
+          record(
+            recordWith({ number: 397217, keyword, xref: ['Cf. A000032.'] }, reservedRecordJson),
+          ),
+          page(batchPage('A000032')),
+        );
+        expect(result.isError).toBeUndefined();
+        expect(calls).toHaveLength(2);
+        expect(structured(result).notice).toBe(expectedNotice);
+        expect(textOf(result)).toContain(expectedNotice);
+      },
+    );
+
+    it('prepends the dead notice on incoming No results. after the zero-hit record check (2 requests)', async () => {
+      const deadRecord = recordWith(
+        { number: 305309, keyword: 'dead', name: 'Duplicate of A085643.' },
+        fibonacciRecordJson,
+      );
+      const { calls, result } = await crossRefs(
+        { aNumber: 'A305309', direction: 'incoming' },
+        page(searchPageText({ query: 'a305309 -id:a305309', status: 'No results.' })),
+        record(deadRecord),
+      );
+      expect(result.isError).toBeUndefined();
+      expect(calls).toHaveLength(2);
+      const expected = `${DEAD_NOTICE} No other OEIS entry mentions this A-number.`;
+      expect(structured(result).notice).toBe(expected);
+      expect(textOf(result)).toContain(expected);
+    });
+
+    it('prepends the dead notice on incoming hits, paginated, past-the-end start, and too_many pages when cached fresh (0 extra requests)', async () => {
+      const deadRecord = recordWith(
+        { number: 305309, keyword: 'dead', name: 'Duplicate of A085643.' },
+        fibonacciRecordJson,
+      );
+      const { calls, service } = serviceOver(
+        record(deadRecord),
+        page(incomingHitsPage('A305309', 2, 2)),
+        page(
+          syntheticSearchPage({
+            count: 10,
+            firstRow: 11,
+            total: 25,
+            query: 'a305309 -id:a305309',
+          }),
+        ),
+        page(
+          syntheticSearchPage({
+            count: 5,
+            firstRow: 11,
+            total: 15,
+            query: 'a305309 -id:a305309',
+          }),
+        ),
+        page(
+          searchPageText({
+            query: 'a305309 -id:a305309',
+            status: 'Too many results. Please narrow search.',
+          }),
+        ),
+      );
+      holder.service = service;
+      await service.getRecord('A305309', createMockContext());
+      expect(calls).toHaveLength(1);
+
+      // Single-page incoming hits (0 extra record requests).
+      const hits = await runToolContract(oeisGetCrossRefs, {
+        aNumber: 'A305309',
+        direction: 'incoming',
+      });
+      expect(hits.isError).toBeUndefined();
+      expect(calls).toHaveLength(2);
+      expect(structured(hits).notice).toBe(DEAD_NOTICE);
+      expect(textOf(hits)).toContain(DEAD_NOTICE);
+
+      // Paginated incoming hits (0 extra record requests).
+      const paged = await runToolContract(oeisGetCrossRefs, {
+        aNumber: 'A305309',
+        direction: 'incoming',
+        start: 10,
+      });
+      expect(paged.isError).toBeUndefined();
+      expect(calls).toHaveLength(3);
+      const expectedPaged = `${DEAD_NOTICE} Showing 11-20 of 25; call again with start 20 for the next page.`;
+      expect(structured(paged).notice).toBe(expectedPaged);
+      expect(textOf(paged)).toContain(expectedPaged);
+
+      // Past-the-end start served from start 10 (0 extra record requests).
+      const pastEnd = await runToolContract(oeisGetCrossRefs, {
+        aNumber: 'A305309',
+        direction: 'incoming',
+        start: 40,
+      });
+      expect(pastEnd.isError).toBeUndefined();
+      expect(calls).toHaveLength(4);
+      const expectedPastEnd = `${DEAD_NOTICE} Start 40 is past the last of 15 entries; this is the last page, from start 10.`;
+      expect(structured(pastEnd).notice).toBe(expectedPastEnd);
+      expect(textOf(pastEnd)).toContain(expectedPastEnd);
+
+      // too_many incoming page (0 extra record requests).
+      const tooMany = await runToolContract(oeisGetCrossRefs, {
+        aNumber: 'A305309',
+        direction: 'incoming',
+        start: 20,
+      });
+      expect(tooMany.isError).toBeUndefined();
+      expect(calls).toHaveLength(5);
+      const expectedTooMany = `${DEAD_NOTICE} OEIS reports too many entries mentioning A305309 to list; narrow with oeis_search_sequences, e.g. "A305309 keyword:core".`;
+      expect(structured(tooMany).notice).toBe(expectedTooMany);
+      expect(textOf(tooMany)).toContain(expectedTooMany);
+    });
+
+    it.each(['allocated', 'recycled'])(
+      'prepends the reserved/recycled notice on incoming hits when a fresh %s record is cached (0 extra requests)',
+      async (keyword) => {
+        const reserved = recordWith({ keyword }, reservedRecordJson);
+        const { calls, service } = serviceOver(
+          record(reserved),
+          page(incomingHitsPage('A397217', 2, 2)),
+        );
+        holder.service = service;
+        await service.getRecord('A397217', createMockContext());
+        expect(calls).toHaveLength(1);
+
+        const hits = await runToolContract(oeisGetCrossRefs, {
+          aNumber: 'A397217',
+          direction: 'incoming',
+        });
+        expect(hits.isError).toBeUndefined();
+        expect(calls).toHaveLength(2);
+        expect(structured(hits).notice).toBe(RESERVED_NOTICE);
+        expect(textOf(hits)).toContain(RESERVED_NOTICE);
+      },
+    );
+
+    it('overrides enrichment.notice locally on oeis_get_cross_refs without changing pagedListEnrichment', () => {
+      const localDesc = oeisGetCrossRefs.enrichment?.notice?.description ?? '';
+      expect(localDesc).toContain('withdrawn (dead)');
+      expect(localDesc).toContain('reserved or recycled');
+      expect(pagedListEnrichment.notice.description).not.toContain('withdrawn');
+      expect(pagedListEnrichment.notice.description).not.toContain('reserved');
     });
   });
 });

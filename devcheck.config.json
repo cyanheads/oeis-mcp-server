@@ -7,12 +7,14 @@
       "tsc-alias",
       "depcheck",
       "@cyanheads/mcp-ts-core",
+      "@duckdb/node-api",
+      "@opentelemetry/api",
       "@socketsecurity/bun-security-scanner"
     ],
     "ignorePatterns": []
   },
   "outdated": {
-    "allowlist": []
+    "allowlist": ["@opentelemetry/api"]
   },
   "lint": {},
   "packaging": {

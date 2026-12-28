@@ -149,7 +149,7 @@ const REFERENCE: Record<Topic, ReferenceTable> = {
       {
         name: '-prefix:',
         description:
-          'Exclude matches, e.g. -keyword:dead. "A000045 -id:A000045" lists the entries that mention A000045.',
+          'Exclude matches, e.g. -keyword:dead; exclusions must accompany at least one positive search term (a query with only negative terms is rejected by OEIS). "A000045 -id:A000045" lists the entries that mention A000045.',
       },
       { name: '~n', description: 'Exclude the number n from a space-separated list of numbers.' },
       {
@@ -214,7 +214,7 @@ const REFERENCE: Record<Topic, ReferenceTable> = {
       {
         name: 'data line',
         description:
-          'The first terms an entry displays, at most about 270 characters. oeis_identify_sequence and an oeis_search_sequences run of terms (bare numbers, seq:, or signed:) match only these, never the b-file.',
+          'The first terms an entry displays, usually under 270 characters. oeis_identify_sequence and an oeis_search_sequences run of terms (bare numbers, seq:, or signed:) match only these, never the b-file.',
       },
       {
         name: 'b-file',

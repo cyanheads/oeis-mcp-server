@@ -8,9 +8,9 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { formatOutline, outlineOnOverflow, type SectionMeta } from '@cyanheads/mcp-ts-core/utils';
+import { lifecycleNotice } from '@/mcp-server/shared/lifecycle-notice.js';
 import { bFileLine, codeSpan, fence, inline, offsetLine } from '@/mcp-server/shared/markdown.js';
 import { ANumberSchema, BFileRangeSchema, blankAsUnset } from '@/mcp-server/shared/oeis-schemas.js';
-import { isReservedEntry } from '@/services/oeis/normalize-record.js';
 import { getOeisService } from '@/services/oeis/oeis-service.js';
 import { SECTION_NAMES, type SectionName, type SequenceRecord } from '@/services/oeis/types.js';
 
@@ -312,17 +312,6 @@ function pageSelection(
   return fit ?? part(1);
 }
 
-/** Guidance for withdrawn, reserved, and recycled A-numbers. */
-function lifecycleNotice(keywords: readonly string[]): string | undefined {
-  if (keywords.includes('dead')) {
-    return 'This entry is withdrawn (keyword dead); its name gives the reason and usually the replacement A-number — pass that to oeis_get_sequence.';
-  }
-  if (isReservedEntry(keywords)) {
-    return 'This A-number is reserved or recycled and has no published sequence yet.';
-  }
-  return;
-}
-
 /** Renders a line section as one code block, one line per item, or "None." when it has no items. */
 function fencedLines(heading: string, lines: readonly string[]): string {
   return `## ${heading}\n\n${lines.length ? fence(lines.join('\n')) : 'None.'}`;
@@ -449,7 +438,7 @@ export const oeisGetSequence = tool('oeis_get_sequence', {
       retryable: true,
       thrownBy: 'service',
       recovery:
-        'oeis.org answered 429 Too Many Requests; wait as long as the retryAfter in the error data says (seconds, or an HTTP date), or 30 seconds if none is shown, then call oeis_get_sequence again.',
+        'oeis.org answered 429 Too Many Requests; wait the retryAfter seconds in the error data, or 30 seconds if none is shown, then call oeis_get_sequence again.',
     },
   ],
 

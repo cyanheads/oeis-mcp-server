@@ -23,6 +23,9 @@ const MINUS_SIGN = String.fromCodePoint(0x2212);
 const ELLIPSIS = String.fromCodePoint(0x2026);
 const BRACKET_PAIRS: Record<string, string> = { '[': ']', '(': ')', '{': '}' };
 const INTEGER = /^-?\d+$/;
+const POSITIVE_DECIMAL = /^\d*\.\d+$/;
+const NEGATIVE_DECIMAL = /^-\d*\.\d+$/;
+const FRACTION = /^-?\d+\/-?[1-9]\d*$/;
 const MAX_TERMS = 60;
 const MAX_DIGITS = 200;
 /** OEIS takes a query of up to 1024 characters; this leaves room for the `signed:` prefix. */
@@ -51,7 +54,9 @@ function normalizeTerms(value: unknown): unknown {
 
 /** The first rule a normalized run breaks, as a message for the caller; `undefined` when valid. */
 function brokenTermsRule(terms: string): string | undefined {
-  if (!terms) return 'no terms given; supply at least one integer, or _ for one unknown term.';
+  if (!terms) {
+    return 'no terms given; supply at least one integer (and optional _ for unknown terms).';
+  }
   const tokens = terms.split(',');
   if (tokens.length > MAX_TERMS) {
     return `${tokens.length} terms given; at most ${MAX_TERMS} are accepted, and about 6 consecutive terms identify a sequence best.`;
@@ -59,12 +64,24 @@ function brokenTermsRule(terms: string): string | undefined {
   for (const [i, token] of tokens.entries()) {
     if (token !== '_' && !INTEGER.test(token)) {
       const shown = token.length > 20 ? `${token.slice(0, 20)}${ELLIPSIS}` : token;
+      if (POSITIVE_DECIMAL.test(token)) {
+        return `term ${i + 1} (${JSON.stringify(shown)}) is a decimal; to look up a constant, pass it to oeis_search_sequences, which matches its digits.`;
+      }
+      if (NEGATIVE_DECIMAL.test(token)) {
+        return `term ${i + 1} (${JSON.stringify(shown)}) is a decimal; to look up a constant, pass it to oeis_search_sequences without the minus sign, which matches its digits.`;
+      }
+      if (FRACTION.test(token)) {
+        return `term ${i + 1} (${JSON.stringify(shown)}) is a fraction; OEIS lists numerators and denominators as separate sequences, so identify each run on its own.`;
+      }
       return `term ${i + 1} (${JSON.stringify(shown)}) is not an integer or _; give integers separated by commas or spaces.`;
     }
     const digits = token.replace('-', '').length;
     if (digits > MAX_DIGITS) {
       return `term ${i + 1} has ${digits} digits; each term may have at most ${MAX_DIGITS}.`;
     }
+  }
+  if (tokens.every((token) => token === '_')) {
+    return 'only _ wildcards given; supply at least one integer term beside _ wildcards.';
   }
   if (terms.length > MAX_QUERY_CHARS) {
     return `${terms.length} characters after normalizing; OEIS takes at most ${MAX_QUERY_CHARS}, so give fewer or shorter terms.`;
@@ -143,7 +160,7 @@ function zeroHitNotice(supplied: readonly string[], matchSigns: boolean): string
 export const oeisIdentifySequence = tool('oeis_identify_sequence', {
   title: 'Identify OEIS Sequence',
   description:
-    'Identify integer sequences that contain a run of consecutive terms, e.g. "1, 2, 5, 14, 42". Returns up to 10 matches per page in OEIS relevance order, each with the index n at which the supplied run begins. For the best hit rate supply about 6 terms and leave off the first one or two, since sources disagree on where a sequence starts. OEIS matches only the first terms of each entry (its data line, at most about 270 characters), not its b-file, so a run from far into a sequence is not found. Takes up to 60 terms, each an integer of at most 200 digits or the wildcard _ for one unknown term.',
+    'Identify integer sequences that contain a run of consecutive terms, e.g. "1, 2, 5, 14, 42". Returns up to 10 matches per page in OEIS relevance order, each with the index n at which the supplied run begins. For the best hit rate supply about 6 terms and leave off the first one or two, since sources disagree on where a sequence starts. OEIS matches only the first terms of each entry (its data line, usually under 270 characters), not its b-file, so a run from far into a sequence is not found. Takes up to 60 terms, each an integer of at most 200 digits or the wildcard _ for one unknown term.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     terms: z
@@ -190,6 +207,15 @@ export const oeisIdentifySequence = tool('oeis_identify_sequence', {
   enrichment: pagedListEnrichment,
   errors: [
     {
+      reason: 'query_rejected',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'oeis.org could not parse the sequence query built from terms.',
+      retryable: false,
+      thrownBy: 'service',
+      recovery:
+        'Pass consecutive integers in terms (with at least one integer beside any _ wildcards) and call oeis_identify_sequence again, or use oeis_search_sequences for general query syntax.',
+    },
+    {
       reason: 'pacer_shed',
       code: JsonRpcErrorCode.RateLimited,
       when: 'The oeis.org request queue would exceed its wait budget.',
@@ -205,7 +231,7 @@ export const oeisIdentifySequence = tool('oeis_identify_sequence', {
       retryable: true,
       thrownBy: 'service',
       recovery:
-        'oeis.org answered 429 Too Many Requests; wait as long as the retryAfter in the error data says (seconds, or an HTTP date), or 30 seconds if none is shown, then call oeis_identify_sequence again.',
+        'oeis.org answered 429 Too Many Requests; wait the retryAfter seconds in the error data, or 30 seconds if none is shown, then call oeis_identify_sequence again.',
     },
   ],
 

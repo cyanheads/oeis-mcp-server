@@ -427,7 +427,7 @@ describe('oeis://sequence/{aNumber}', () => {
         res('slow', { status: 429, headers: { 'retry-after': '120' } }),
       );
       expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
-      expect(error.data).toMatchObject({ reason: 'upstream_rate_limited', retryAfter: '120' });
+      expect(error.data).toMatchObject({ reason: 'upstream_rate_limited', retryAfter: 120 });
     });
 
     it('fails a record missing required fields once, as non-retryable upstream_unparseable', async () => {

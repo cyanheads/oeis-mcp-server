@@ -128,6 +128,20 @@ describe('LruCache', () => {
     expect(cache.peek('a')).toBeUndefined();
     expect(cache.peek('b')).toBeDefined();
   });
+
+  it('iterates cached entries in LRU order without disturbing recency', () => {
+    const cache = new LruCache<string>(10);
+    cache.set('a', 'alpha', 4, 100);
+    cache.set('b', 'beta', 4, 200);
+    expect([...cache.entries()]).toEqual([
+      ['a', { value: 'alpha', bytes: 4, expiresAt: 100 }],
+      ['b', { value: 'beta', bytes: 4, expiresAt: 200 }],
+    ]);
+    // Iterating did not promote 'a', so inserting 'c' still evicts 'a'.
+    cache.set('c', 'gamma', 4, 300);
+    expect(cache.peek('a')).toBeUndefined();
+    expect([...cache.entries()].map(([key]) => key)).toEqual(['b', 'c']);
+  });
 });
 
 describe('heapCharge', () => {

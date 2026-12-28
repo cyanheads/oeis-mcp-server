@@ -308,13 +308,19 @@ describe('oeis_get_sequence', () => {
       expect(withNulls.result.isError).toBeUndefined();
     });
 
-    it('rejects an unknown section name, comma/newline lists, padded lone names, and non-array sections values', async () => {
+    it('accepts differently cased or padded section names through framework option repair', async () => {
+      for (const sections of [['Formulas'], ' formulas ']) {
+        const { result } = await fetchSequence({ aNumber: 'A45', sections }, ok());
+        expect(result.isError).toBeUndefined();
+        expect(structured(result).formulas).toBeInstanceOf(Array);
+      }
+    });
+
+    it('rejects an unknown section name, comma/newline lists, and non-array sections values', async () => {
       for (const sections of [
         ['formula'],
-        ['Formulas'],
         ['formulas', 'bogus'],
         'bogus',
-        ' formulas ',
         'formulas,programs',
         'formulas\nprograms',
         7,
@@ -1066,7 +1072,7 @@ describe('oeis_get_sequence', () => {
       );
       expect(errorOf(result)).toMatchObject({
         code: JsonRpcErrorCode.RateLimited,
-        data: { retryAfter: '120' },
+        data: { retryAfter: 120 },
       });
       expect(calls).toHaveLength(1);
     });

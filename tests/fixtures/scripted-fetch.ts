@@ -70,15 +70,19 @@ export interface FileVersion {
   body: string;
   /** Strong ETag, quotes included: `"935323c7…"`. */
   etag: string;
+  /** Optional `Last-Modified` HTTP-date header; enables `If-Modified-Since` → `304` handling. */
+  lastModified?: string;
 }
 
 /**
  * A step serving `state.version` the way oeis.org served real b-files on 2026-10-01 and 2026-10-02:
- * a satisfiable `Range` answers `206` with `Content-Range: bytes a-e/size` (the end clipped to the
- * file), the ETag, and `Accept-Ranges: bytes`; a range starting past the end answers `416` with an
- * XML body and no `Content-Range`; an `If-Range` other than the current ETag (checked before the
- * range, so even a range past the end), or no `Range`, answers `200` with the whole file. That `200`
- * carries `Content-Length`, `Accept-Ranges`, and the strong ETag only to a request sending
+ * when `lastModified` is set and a request sends a matching or newer `If-Modified-Since`, answers
+ * `304` ahead of `Range` with the ETag and `Last-Modified` and an empty body; a satisfiable `Range`
+ * answers `206` with `Content-Range: bytes a-e/size` (the end clipped to the file), the ETag, and
+ * `Accept-Ranges: bytes`; a range starting past the end answers `416` with an XML body and no
+ * `Content-Range`; an `If-Range` other than the current ETag (checked before the range, so even a
+ * range past the end), or no `Range`, answers `200` with the whole file. That `200` carries
+ * `Content-Length`, `Accept-Ranges`, and the strong ETag only to a request sending
  * `Accept-Encoding: identity`; to any other it comes compressed, with none of the three and a weak
  * ETag (fetch decodes the body, so the text is the same). Assign `state.version` to change the file
  * between requests.
@@ -88,15 +92,27 @@ export function rangedFile(version: FileVersion) {
   let encodedFor: string | undefined;
   let bytes = new Uint8Array(0);
   const step = ({ headers }: FetchCall): Response => {
-    const { body, etag } = state.version;
+    const { body, etag, lastModified } = state.version;
     if (encodedFor !== body) {
       bytes = new TextEncoder().encode(body);
       encodedFor = body;
     }
-    const common = {
+    const ifModifiedSince = headers.get('if-modified-since');
+    if (ifModifiedSince !== null && lastModified !== undefined) {
+      const imsMs = Date.parse(ifModifiedSince);
+      const lmMs = Date.parse(lastModified);
+      if (Number.isFinite(imsMs) && Number.isFinite(lmMs) && lmMs <= imsMs) {
+        return new Response(null, {
+          status: 304,
+          headers: { etag, 'last-modified': lastModified },
+        });
+      }
+    }
+    const common: Record<string, string> = {
       'accept-ranges': 'bytes',
       'content-type': 'text/plain; charset=utf-8',
       etag,
+      ...(lastModified !== undefined && { 'last-modified': lastModified }),
     };
     const range = /^bytes=(\d+)-(\d*)$/.exec(headers.get('range') ?? '');
     const ifRange = headers.get('if-range');
@@ -104,7 +120,11 @@ export function rangedFile(version: FileVersion) {
       if (headers.get('accept-encoding') !== 'identity') {
         return new Response(bytes, {
           status: 200,
-          headers: { 'content-type': common['content-type'], etag: `W/${etag}` },
+          headers: {
+            'content-type': common['content-type'] ?? 'text/plain; charset=utf-8',
+            etag: `W/${etag}`,
+            ...(lastModified !== undefined && { 'last-modified': lastModified }),
+          },
         });
       }
       return new Response(bytes, {

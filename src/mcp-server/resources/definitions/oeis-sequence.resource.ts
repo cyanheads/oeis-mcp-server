@@ -42,7 +42,7 @@ export const oeisSequenceResource = resource('oeis://sequence/{aNumber}', {
       retryable: true,
       thrownBy: 'service',
       recovery:
-        'oeis.org answered 429 Too Many Requests; wait as long as the retryAfter in the error data says (seconds, or an HTTP date), or 30 seconds if none is shown, then read this resource again.',
+        'oeis.org answered 429 Too Many Requests; wait the retryAfter seconds in the error data, or 30 seconds if none is shown, then read this resource again.',
     },
   ],
 

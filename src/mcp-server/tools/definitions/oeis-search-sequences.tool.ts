@@ -16,6 +16,7 @@ import {
   pageStartSchema,
   SequenceSummarySchema,
 } from '@/mcp-server/shared/oeis-schemas.js';
+import { KNOWN_PREFIXES } from '@/services/oeis/internal-format.js';
 import { getOeisService } from '@/services/oeis/oeis-service.js';
 import type { SearchSort } from '@/services/oeis/types.js';
 
@@ -25,29 +26,6 @@ const SORT_ORDERS = [
   'created',
   'modified',
 ] as const satisfies readonly SearchSort[];
-
-/** Search prefixes OEIS recognizes (oeis.org/hints.html, verified 2026-09-29). */
-const KNOWN_PREFIXES = new Set([
-  'id',
-  'seq',
-  'signed',
-  'subseq',
-  'signedsubseq',
-  'name',
-  'offset',
-  'comment',
-  'ref',
-  'link',
-  'formula',
-  'example',
-  'maple',
-  'mathematica',
-  'program',
-  'xref',
-  'keyword',
-  'author',
-  'extension',
-]);
 
 /** One token of the `Search:` echo: a quoted phrase, other non-space text, or a lone `"`. */
 const ECHO_TOKEN = /"[^"]*"|[^\s"]+|"/g;
@@ -162,10 +140,13 @@ export function readEcho(effectiveQuery: string, query?: string): EchoReading {
   };
 }
 
-/** `word:` prefixes in the query that OEIS does not recognize; quoted phrases are skipped. */
-function unknownPrefixes(query: string): string[] {
+/**
+ * `word:` prefixes in the query that OEIS does not recognize; quoted phrases (including an
+ * unclosed trailing quote, matching OEIS and `QUERY_TOKEN`) are skipped.
+ */
+export function unknownPrefixes(query: string): string[] {
   const unknown = new Set<string>();
-  for (const token of query.replace(/"[^"]*"/g, ' ').split(/[\s|]+/)) {
+  for (const token of query.replace(/"[^"]*(?:"|$)/g, ' ').split(/[\s|]+/)) {
     const prefix = /^-?([A-Za-z]+):/.exec(token)?.[1]?.toLowerCase();
     if (prefix && !KNOWN_PREFIXES.has(prefix)) unknown.add(prefix);
   }
@@ -221,6 +202,7 @@ export const oeisSearchSequences = tool('oeis_search_sequences', {
       .trim()
       .min(1)
       .max(1000)
+      .overwrite((q) => q.replace(/[\u201C-\u201F]/g, '"'))
       .describe(
         'OEIS query, sent as written. Examples: keyword:core fibonacci; author:Sloane; "Catalan numbers" (a quoted phrase); 1,2,5,14,42 (separate terms with commas: with spaces alone, a negative term after the first starts a new run and fewer than three numbers are not joined). oeis_list_reference topic search_syntax lists the prefixes and operators.',
       ),
@@ -257,6 +239,15 @@ export const oeisSearchSequences = tool('oeis_search_sequences', {
   },
   errors: [
     {
+      reason: 'query_rejected',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'oeis.org could not parse the search query (for example, only negative terms, a bare prefix without search words, or invalid sequence syntax).',
+      retryable: false,
+      thrownBy: 'service',
+      recovery:
+        'Rewrite the query and call oeis_search_sequences again: pair any - exclusion with a positive term, put search words immediately after any prefix:, and check term syntax. Call oeis_list_reference with topic search_syntax for valid query syntax.',
+    },
+    {
       reason: 'pacer_shed',
       code: JsonRpcErrorCode.RateLimited,
       when: 'The oeis.org request queue would exceed its wait budget.',
@@ -272,7 +263,7 @@ export const oeisSearchSequences = tool('oeis_search_sequences', {
       retryable: true,
       thrownBy: 'service',
       recovery:
-        'oeis.org answered 429 Too Many Requests; wait as long as the retryAfter in the error data says (seconds, or an HTTP date), or 30 seconds if none is shown, then call oeis_search_sequences again.',
+        'oeis.org answered 429 Too Many Requests; wait the retryAfter seconds in the error data, or 30 seconds if none is shown, then call oeis_search_sequences again.',
     },
   ],
 

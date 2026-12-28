@@ -14,8 +14,10 @@ import { createPacer } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { oeisIdentifySequence } from '@/mcp-server/tools/definitions/oeis-identify-sequence.tool.js';
 import { OeisService } from '@/services/oeis/oeis-service.js';
+import { cpuMs } from '../fixtures/cpu-time.js';
 import {
   capturedBFileSearchRecords,
+  capturedQueryParseErrors,
   capturedSearchRecords,
   clampedSearchPage,
   fibonacciSearchRecord,
@@ -121,7 +123,6 @@ describe('oeis_identify_sequence', () => {
       ['0, 0, 0', '0,0,0'],
       ['007, 1', '007,1'],
       ['1, _, 5', '1,_,5'],
-      ['_', '_'],
       ['_, _, 3', '_,_,3'],
       ['[1, 2, _, 14]', '1,2,_,14'],
     ])('reads %j as %j', (given, expected) => {
@@ -134,6 +135,9 @@ describe('oeis_identify_sequence', () => {
       ['commas only', ',,,'],
       ['an empty bracket pair', '[]'],
       ['an ellipsis alone', '...'],
+      ['a lone wildcard', '_'],
+      ['two wildcards only', '_, _'],
+      ['bracketed wildcards with ellipsis', '[_, _, ...]'],
       ['letters', 'a, b, c'],
       ['a mixed token', '1, 2x, 3'],
       ['a decimal', '1.5, 2'],
@@ -164,13 +168,15 @@ describe('oeis_identify_sequence', () => {
       expect(oeisIdentifySequence.input.safeParse({ terms: null }).success).toBe(false);
     });
 
-    it('accepts 60 terms and rejects 61', () => {
+    it('accepts 60 terms (including 59 wildcards plus one integer) and rejects 61 or 60 wildcards alone', () => {
       const sixty = Array.from({ length: 60 }, (_, i) => String(i + 1)).join(',');
       expect(parsedTerms(sixty)).toBe(sixty);
       expect(oeisIdentifySequence.input.safeParse({ terms: `${sixty},61` }).success).toBe(false);
-      const wild = Array.from({ length: 60 }, () => '_').join(',');
-      expect(parsedTerms(wild)).toBe(wild);
-      expect(oeisIdentifySequence.input.safeParse({ terms: `${wild},_` }).success).toBe(false);
+      const fiftyNineWildPlusOne = [...Array.from({ length: 59 }, () => '_'), '1'].join(',');
+      expect(parsedTerms(fiftyNineWildPlusOne)).toBe(fiftyNineWildPlusOne);
+      const sixtyWild = Array.from({ length: 60 }, () => '_').join(',');
+      expect(oeisIdentifySequence.input.safeParse({ terms: sixtyWild }).success).toBe(false);
+      expect(oeisIdentifySequence.input.safeParse({ terms: `${sixtyWild},_` }).success).toBe(false);
     });
 
     it('accepts a 200-digit term (signed too) and rejects 201 digits', () => {
@@ -222,11 +228,14 @@ describe('oeis_identify_sequence', () => {
     const sixtyOne = Array.from({ length: 61 }, (_, i) => String(i + 1)).join(', ');
     const sixLong = Array.from({ length: 6 }, () => '9'.repeat(200)).join(',');
 
+    const sixtyWild = Array.from({ length: 60 }, () => '_').join(', ');
+    const sixtyOneWild = Array.from({ length: 61 }, () => '_').join(', ');
+
     it.each([
       [
         'an empty run',
         ',,,',
-        'no terms given; supply at least one integer, or _ for one unknown term.',
+        'no terms given; supply at least one integer (and optional _ for unknown terms).',
       ],
       [
         '61 terms',
@@ -234,9 +243,19 @@ describe('oeis_identify_sequence', () => {
         '61 terms given; at most 60 are accepted, and about 6 consecutive terms identify a sequence best.',
       ],
       [
+        '61 wildcards (max-terms precedes all-wildcard)',
+        sixtyOneWild,
+        '61 terms given; at most 60 are accepted, and about 6 consecutive terms identify a sequence best.',
+      ],
+      [
         'a decimal',
         '1, 1.5, 2',
-        'term 2 ("1.5") is not an integer or _; give integers separated by commas or spaces.',
+        'term 2 ("1.5") is a decimal; to look up a constant, pass it to oeis_search_sequences, which matches its digits.',
+      ],
+      [
+        'a wildcard beside a non-integer (bad-token precedes all-wildcard)',
+        '_, abc',
+        'term 2 ("abc") is not an integer or _; give integers separated by commas or spaces.',
       ],
       [
         'a semicolon separator',
@@ -254,6 +273,26 @@ describe('oeis_identify_sequence', () => {
         'term 2 has 201 digits; each term may have at most 200.',
       ],
       [
+        'a wildcard beside a 201-digit term (max-digits precedes all-wildcard)',
+        `_, ${'9'.repeat(201)}`,
+        'term 2 has 201 digits; each term may have at most 200.',
+      ],
+      [
+        'a lone wildcard',
+        '_',
+        'only _ wildcards given; supply at least one integer term beside _ wildcards.',
+      ],
+      [
+        'multiple wildcards only',
+        '_, _',
+        'only _ wildcards given; supply at least one integer term beside _ wildcards.',
+      ],
+      [
+        '60 wildcards',
+        sixtyWild,
+        'only _ wildcards given; supply at least one integer term beside _ wildcards.',
+      ],
+      [
         'a run over 1000 characters',
         sixLong,
         '1205 characters after normalizing; OEIS takes at most 1000, so give fewer or shorter terms.',
@@ -261,6 +300,23 @@ describe('oeis_identify_sequence', () => {
     ])('rejects %s with one message naming the rule', (_label, terms, message) => {
       expect(messagesFor(terms)).toEqual([message]);
     });
+
+    it.each(['_', '_, _', sixtyWild])(
+      'rejects all-wildcard run %j locally as invalid_arguments with 0 upstream calls',
+      async (terms) => {
+        const { calls, result } = await identify({ terms }, page(resultsSearchPage));
+        expect(result.isError).toBe(true);
+        expect(calls).toHaveLength(0);
+        expect(errorOf(result)).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message: expect.stringContaining('only _ wildcards given'),
+          data: { reason: 'invalid_arguments' },
+        });
+        expect(render(textOf(result)).text).toContain(
+          'only _ wildcards given; supply at least one integer term beside _ wildcards.',
+        );
+      },
+    );
 
     it('answers a rejected terms with invalid_arguments and no request', async () => {
       const { calls, result } = await identify({ terms: 'a, b' }, page(resultsSearchPage));
@@ -275,6 +331,135 @@ describe('oeis_identify_sequence', () => {
     it('carries the rule broken into content[]', async () => {
       const { result } = await identify({ terms: sixtyOne }, page(resultsSearchPage));
       expect(textOf(result)).toContain('terms: 61 terms given; at most 60 are accepted');
+    });
+
+    describe('decimal and fraction hints', () => {
+      const posDecimal = (pos: number, shown: string) =>
+        `term ${pos} (${JSON.stringify(shown)}) is a decimal; to look up a constant, pass it to oeis_search_sequences, which matches its digits.`;
+      const negDecimal = (pos: number, shown: string) =>
+        `term ${pos} (${JSON.stringify(shown)}) is a decimal; to look up a constant, pass it to oeis_search_sequences without the minus sign, which matches its digits.`;
+      const fraction = (pos: number, shown: string) =>
+        `term ${pos} (${JSON.stringify(shown)}) is a fraction; OEIS lists numerators and denominators as separate sequences, so identify each run on its own.`;
+      const generic = (pos: number, shown: string) =>
+        `term ${pos} (${JSON.stringify(shown)}) is not an integer or _; give integers separated by commas or spaces.`;
+
+      it.each([
+        ['a positive constant', '1.6180339887', posDecimal(1, '1.6180339887')],
+        ['a leading-dot decimal', '.5', posDecimal(1, '.5')],
+        ['multiple positive decimals', '1.5, 2.5', posDecimal(1, '1.5')],
+        ['a positive decimal at position 3', '1, 2, 1.5', posDecimal(3, '1.5')],
+        ['a valid term followed by a positive decimal', '1, 1.5', posDecimal(2, '1.5')],
+        [
+          'a positive decimal with trailing ellipsis',
+          '1.6180339887...',
+          posDecimal(1, '1.6180339887'),
+        ],
+        [
+          'a >20-char positive decimal (truncated)',
+          '1.6180339887498948482045868',
+          posDecimal(1, '1.618033988749894848…'),
+        ],
+        [
+          'a >200-char positive decimal (classified before MAX_DIGITS)',
+          `3.${'1'.repeat(248)}`,
+          posDecimal(1, `3.${'1'.repeat(18)}…`),
+        ],
+        ['a negative constant', '-0.5772156649', negDecimal(1, '-0.5772156649')],
+        ['a U+2212 negative constant', '−0.5772156649', negDecimal(1, '-0.5772156649')],
+        ['a negative leading-dot decimal', '-.5', negDecimal(1, '-.5')],
+        ['a U+2212 negative leading-dot decimal', '−.5', negDecimal(1, '-.5')],
+        [
+          'a >20-char negative decimal (truncated)',
+          '-0.5772156649015328606065',
+          negDecimal(1, '-0.57721566490153286…'),
+        ],
+        ['a wildcard followed by a negative decimal', '_, -0.5', negDecimal(2, '-0.5')],
+        ['a run of fractions', '1/2, 1/6', fraction(1, '1/2')],
+        ['a bracketed fraction run with ellipsis', '[1/2, 1/6, ...]', fraction(1, '1/2')],
+        ['a negative fraction', '-1/2', fraction(1, '-1/2')],
+        ['a U+2212 negative fraction', '−1/2', fraction(1, '-1/2')],
+        ['a fraction with negative denominator', '1/-2', fraction(1, '1/-2')],
+        ['a fraction with U+2212 denominator', '1/−2', fraction(1, '1/-2')],
+        ['a fraction with negative numerator and denominator', '-1/-2', fraction(1, '-1/-2')],
+        ['a zero-numerator fraction', '0/3', fraction(1, '0/3')],
+        ['a wildcard followed by a fraction', '_, 1/2', fraction(2, '1/2')],
+        [
+          'a >20-char fraction (truncated)',
+          '12345678901/23456789012',
+          fraction(1, '12345678901/23456789…'),
+        ],
+        ['zero denominator 1/0', '1/0', generic(1, '1/0')],
+        ['negative zero denominator 1/-0', '1/-0', generic(1, '1/-0')],
+        ['double zero denominator 1/00', '1/00', generic(1, '1/00')],
+        ['explicit plus decimal +0.5', '+0.5', generic(1, '+0.5')],
+        ['trailing dot 1.', '1.', generic(1, '1.')],
+        ['scientific notation 1e5', '1e5', generic(1, '1e5')],
+        ['chained slashes 1/2/3', '1/2/3', generic(1, '1/2/3')],
+        ['a bare dot', '.', generic(1, '.')],
+        ['a negative bare dot', '-.', generic(1, '-.')],
+        ['a decimal denominator 1/.5', '1/.5', generic(1, '1/.5')],
+        ['letters a, b', 'a, b', generic(1, 'a')],
+        ['semicolons 1; 2; 3', '1; 2; 3', generic(1, '1;')],
+      ])('routes %s (%j) to the exact message', (_label, terms, expected) => {
+        expect(messagesFor(terms)).toEqual([expected]);
+      });
+
+      it.each([
+        ['positive decimal', '1.6180339887', posDecimal(1, '1.6180339887')],
+        ['leading-dot decimal', '.5', posDecimal(1, '.5')],
+        [
+          'long positive decimal',
+          '1.6180339887498948482045868',
+          posDecimal(1, '1.618033988749894848…'),
+        ],
+        ['negative decimal', '-0.5772156649', negDecimal(1, '-0.5772156649')],
+        ['U+2212 negative decimal', '−0.5772156649', negDecimal(1, '-0.5772156649')],
+        ['negative leading-dot decimal', '-.5', negDecimal(1, '-.5')],
+        ['fraction run', '1/2, 1/6', fraction(1, '1/2')],
+        ['U+2212 fraction', '−1/2', fraction(1, '-1/2')],
+        ['negative denominator fraction', '1/-2', fraction(1, '1/-2')],
+        ['wildcard + fraction', '_, 1/2', fraction(2, '1/2')],
+        ['valid + decimal', '1, 1.5', posDecimal(2, '1.5')],
+        ['zero denominator generic', '1/0', generic(1, '1/0')],
+        ['negative zero denominator generic', '1/-0', generic(1, '1/-0')],
+        ['explicit plus decimal generic', '+0.5', generic(1, '+0.5')],
+        ['trailing dot generic', '1.', generic(1, '1.')],
+        ['scientific notation generic', '1e5', generic(1, '1e5')],
+        ['chained slashes generic', '1/2/3', generic(1, '1/2/3')],
+        ['bare dot generic', '.', generic(1, '.')],
+        ['negative bare dot generic', '-.', generic(1, '-.')],
+      ])(
+        'rejects %s (%j) via contract with invalid_arguments, 0 upstream calls, and content[] parity',
+        async (_label, terms, expected) => {
+          const { calls, result } = await identify({ terms }, page(resultsSearchPage));
+          expect(result.isError).toBe(true);
+          expect(calls).toHaveLength(0);
+          expect(errorOf(result)).toMatchObject({
+            code: JsonRpcErrorCode.InvalidParams,
+            message: expect.stringContaining(expected),
+            data: { reason: 'invalid_arguments' },
+          });
+          expect(render(textOf(result)).text).toContain(expected);
+        },
+      );
+
+      it('evaluates decimal and fraction patterns in linear time on 100k-digit pathological inputs', () => {
+        const cases: readonly [string, string][] = [
+          [`${'9'.repeat(100_000)}.`, generic(1, `${'9'.repeat(20)}…`)],
+          [`-${'9'.repeat(100_000)}.`, generic(1, `-${'9'.repeat(19)}…`)],
+          [`${'9'.repeat(100_000)}.5`, posDecimal(1, `${'9'.repeat(20)}…`)],
+          [`-${'9'.repeat(100_000)}.5`, negDecimal(1, `-${'9'.repeat(19)}…`)],
+          [`${'9'.repeat(50_000)}/${'9'.repeat(50_000)}a`, generic(1, `${'9'.repeat(20)}…`)],
+          [`${'9'.repeat(100_000)}/0`, generic(1, `${'9'.repeat(20)}…`)],
+          [`${'9'.repeat(50_000)}/${'9'.repeat(50_000)}`, fraction(1, `${'9'.repeat(20)}…`)],
+        ];
+        const ms = cpuMs(() => {
+          for (const [terms, expected] of cases) {
+            expect(messagesFor(terms)).toEqual([expected]);
+          }
+        });
+        expect(ms).toBeLessThan(500);
+      });
     });
   });
 
@@ -540,16 +725,25 @@ describe('oeis_identify_sequence', () => {
     });
 
     describe('wildcards', () => {
-      it('lets _ match any single term', async () => {
+      it('lets _ match any single term, including leading wildcards beside an integer', async () => {
         const { result } = await identify({ terms: '1, _, 5' }, page(resultsSearchPage));
         const [catalan] = rows(result);
         // Catalan from n = 0: 1,1,2,5 — the pattern 1,_,5 first matches at position 1.
         expect(catalan?.matchStartIndex).toBe(1);
+
+        const leading = await identify({ terms: '_, _, 2' }, page(resultsSearchPage));
+        // Catalan starts 1, 1, 2 at n = 0; Fibonacci starts 0, 1, 1, 2 at n = 0 (matches at n = 1).
+        expect(rows(leading.result).map((row) => row.matchStartIndex)).toEqual([0, 1]);
       });
 
-      it('matches a lone _ at the first position', async () => {
-        const { result } = await identify({ terms: '_' }, page(resultsSearchPage));
-        expect(rows(result).map((row) => row.matchStartIndex)).toEqual([0, 0]);
+      it('rejects a lone _ locally instead of querying upstream', async () => {
+        const { calls, result } = await identify({ terms: '_' }, page(resultsSearchPage));
+        expect(result.isError).toBe(true);
+        expect(calls).toHaveLength(0);
+        expect(errorOf(result)).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          data: { reason: 'invalid_arguments' },
+        });
       });
 
       it('requires every non-wildcard term to match', async () => {
@@ -920,7 +1114,7 @@ describe('oeis_identify_sequence', () => {
       const RETRY =
         'Drop the first term or two and retry; sequences often start at a different index.';
       const DATA_LINE =
-        'OEIS matches only the first terms of each entry (its data line, at most about 270 characters), so a long run or one from far into a sequence is not found; give about 6 of the earliest terms you have.';
+        'OEIS matches only the first terms of each entry (its data line, usually under 270 characters), so a long run or one from far into a sequence is not found; give about 6 of the earliest terms you have.';
       const DROP_FIRST =
         'If these are the earliest terms you have, drop the first one and retry in case it is wrong.';
       const CLOSING =
@@ -929,7 +1123,7 @@ describe('oeis_identify_sequence', () => {
         `The terms share a common factor of ${g}; try the terms divided by ${g}.`;
       const TODAY = [OPENING, RETRY, CLOSING].join(' ');
       const PAST_DATA_LINE =
-        'No OEIS entry contains these terms consecutively in its data line. OEIS matches only the first terms of each entry (its data line, at most about 270 characters), so a long run or one from far into a sequence is not found; give about 6 of the earliest terms you have. If these are the earliest terms you have, drop the first one and retry in case it is wrong. For words, formulas, or prefixes call oeis_search_sequences; oeis_list_reference topic search_syntax lists the syntax.';
+        'No OEIS entry contains these terms consecutively in its data line. OEIS matches only the first terms of each entry (its data line, usually under 270 characters), so a long run or one from far into a sequence is not found; give about 6 of the earliest terms you have. If these are the earliest terms you have, drop the first one and retry in case it is wrong. For words, formulas, or prefixes call oeis_search_sequences; oeis_list_reference topic search_syntax lists the syntax.';
 
       const fib = (n: number) => {
         let [a, b] = [0n, 1n];
@@ -950,11 +1144,12 @@ describe('oeis_identify_sequence', () => {
         expect(result.isError).toBeUndefined();
         expect(structured(result).notice).toBe(expected);
         expect(textOf(result)).toContain(`> ${expected}`);
+        expect(render(textOf(result)).text).toContain(expected);
       }
 
       it('states the data-line limit in the tool description, after the start-index advice', () => {
         expect(oeisIdentifySequence.description).toContain(
-          'since sources disagree on where a sequence starts. OEIS matches only the first terms of each entry (its data line, at most about 270 characters), not its b-file, so a run from far into a sequence is not found. Takes up to 60 terms',
+          'since sources disagree on where a sequence starts. OEIS matches only the first terms of each entry (its data line, usually under 270 characters), not its b-file, so a run from far into a sequence is not found. Takes up to 60 terms',
         );
       });
 
@@ -1018,7 +1213,7 @@ describe('oeis_identify_sequence', () => {
         );
       });
 
-      it('names the data line for 60 four-digit terms, longer than any data line', async () => {
+      it('names the data line for 60 four-digit terms, past the 270-character threshold', async () => {
         const terms = fourDigit(60);
         expect(terms.split(',')).toHaveLength(60);
         expect(terms.length).toBeGreaterThan(270);
@@ -1141,6 +1336,40 @@ describe('oeis_identify_sequence', () => {
       expect(calls).toHaveLength(1);
     });
 
+    it('surfaces an upstream query parse error as non-retryable query_rejected in 1 attempt, uncached, with identify recovery', async () => {
+      const { calls, service } = serviceOver(page(capturedQueryParseErrors.invalidSequenceSearch));
+      holder.service = service;
+
+      const first = await runToolContract(oeisIdentifySequence, { terms: '1, _, 5' });
+      expect(first.isError).toBe(true);
+      expect(calls).toHaveLength(1);
+      expect(errorOf(first)).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message: expect.stringContaining('invalid sequence'),
+        data: {
+          reason: 'query_rejected',
+          retryable: false,
+          queryIssue: 'invalid_sequence_search',
+          recovery: { hint: expect.stringContaining('oeis_identify_sequence') },
+        },
+      });
+      const hint = (errorOf(first).data.recovery as { hint: string }).hint;
+      expect(hint).not.toContain('-prefix');
+      expect(hint).not.toContain('prefix:');
+      const text = textOf(first);
+      expect(text).toContain('invalid sequence');
+      expect(text).toContain('Recovery:');
+      expect(text).toContain('reason query_rejected');
+      expect(text).toContain('not retryable');
+      const rendered = render(text).text;
+      expect(rendered).toContain(errorOf(first).message);
+      expect(rendered).toContain(hint);
+
+      const second = await runToolContract(oeisIdentifySequence, { terms: '1, _, 5' });
+      expect(second.isError).toBe(true);
+      expect(calls).toHaveLength(2);
+    });
+
     it('surfaces an edge 403 as upstream_refused, never Forbidden, without retrying', async () => {
       const { calls, result } = await identify(
         { terms: '1,2,3,4' },
@@ -1162,7 +1391,7 @@ describe('oeis_identify_sequence', () => {
         code: JsonRpcErrorCode.RateLimited,
         data: {
           reason: 'upstream_rate_limited',
-          retryAfter: '120',
+          retryAfter: 120,
           recovery: { hint: expect.stringContaining('oeis_identify_sequence again') },
         },
       });
@@ -1292,8 +1521,15 @@ describe('oeis_identify_sequence', () => {
       expect(textOf(result)).toContain('**Keywords:** none');
     });
 
-    it('declares its pacer_shed and upstream_rate_limited contracts with the design code and the retry hint', () => {
+    it('declares its query_rejected, pacer_shed, and upstream_rate_limited contracts', () => {
       expect(oeisIdentifySequence.errors).toEqual([
+        expect.objectContaining({
+          reason: 'query_rejected',
+          code: JsonRpcErrorCode.ValidationError,
+          retryable: false,
+          thrownBy: 'service',
+          recovery: expect.stringContaining('oeis_identify_sequence'),
+        }),
         expect.objectContaining({
           reason: 'pacer_shed',
           code: JsonRpcErrorCode.RateLimited,

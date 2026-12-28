@@ -11,12 +11,17 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createFetchMock, createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { createPacer, type Pacer } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { parseOeisFileUrl } from '@/services/oeis/file-url.js';
 import {
+  DEFAULT_FILE_LIMIT_BYTES,
   disposeOeisService,
+  fileChunkCharge,
   getOeisService,
   initOeisService,
+  MAX_FILE_LIMIT_BYTES,
   OeisService,
 } from '@/services/oeis/oeis-service.js';
+import type { BFileStageRead, FileRead } from '@/services/oeis/types.js';
 import { cpuMsAsync } from '../../fixtures/cpu-time.js';
 import {
   bFileText,
@@ -43,6 +48,7 @@ import {
   steppedBFile,
   synthesizedBFile,
   tooManySearchPage,
+  trailingCommentsBFile,
 } from '../../fixtures/oeis-upstream.js';
 import {
   type FetchStep,
@@ -431,7 +437,7 @@ describe('OeisService.getRecord', () => {
       const h = harness([res('slow down', { status: 429, headers: { 'retry-after': '120' } })]);
       const error = await caught(h.service.getRecord('A000045', h.ctx));
       expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
-      expect(error.data).toMatchObject({ reason: 'upstream_rate_limited', retryAfter: '120' });
+      expect(error.data).toMatchObject({ reason: 'upstream_rate_limited', retryAfter: 120 });
       expect(h.fetchCalls).toHaveLength(1);
     });
 
@@ -503,7 +509,7 @@ describe('OeisService.getRecord', () => {
       const error = await caught(withBackoff(h.service.getRecord('A000045', h.ctx)));
       expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
       expect(error.message).toBe('OEIS returned HTTP 503. (failed after 3 attempts)');
-      expect(error.data).toMatchObject({ status: 503, retryAfter: '1', retryAttempts: 3 });
+      expect(error.data).toMatchObject({ status: 503, retryAfter: 1, retryAttempts: 3 });
       expect(error.data).not.toHaveProperty('body');
       expect(error.data).not.toHaveProperty('responseBody');
       expect(JSON.stringify(error.data)).not.toContain('db01');
@@ -939,7 +945,7 @@ describe('OeisService.search', () => {
       const error = await caught(h.service.search({ q: 'x', sort: 'relevance', start: 0 }, ctx));
       expect(error).toMatchObject({
         code: JsonRpcErrorCode.RateLimited,
-        data: { reason: 'upstream_rate_limited', retryAfter: '90' },
+        data: { reason: 'upstream_rate_limited', retryAfter: 90 },
       });
     });
   });
@@ -1213,6 +1219,27 @@ describe('OeisService.getBFile', () => {
       expect(h.fetchCalls).toHaveLength(2);
     });
 
+    it('characterizes missing b-file 7-day cache expiry: stays cached until 7 d, then refetches without If-Modified-Since', async () => {
+      const h = harness([
+        res('<html>Not found</html>', {
+          status: 404,
+          headers: { 'last-modified': FIBONACCI_LAST_MODIFIED },
+        }),
+        res(fibonacciBFile, { status: 200 }),
+      ]);
+      await expect(h.service.getBFile('A388000', ctx)).resolves.toEqual({ status: 'missing' });
+      h.clock.now += 7 * DAY - 1;
+      await expect(h.service.getBFile('A388000', ctx)).resolves.toEqual({ status: 'missing' });
+      expect(h.fetchCalls).toHaveLength(1);
+      h.clock.now += 1;
+      await expect(h.service.getBFile('A388000', ctx)).resolves.toMatchObject({
+        status: 'ok',
+        lastIndex: 14,
+      });
+      expect(h.fetchCalls).toHaveLength(2);
+      expect(h.fetchCalls[1]?.headers.has('if-modified-since')).toBe(false);
+    });
+
     it('uses the seven-digit path for a seven-digit A-number', async () => {
       const h = harness([res(bFileText(['1', '2']), { status: 200 })]);
       await h.service.getBFile('A1234567', ctx);
@@ -1291,6 +1318,574 @@ describe('OeisService.getBFile', () => {
         status: 'ok',
       });
       expect(h.fetchCalls).toHaveLength(2);
+    });
+  });
+
+  describe('revalidation, invalidation, and bFileModified', () => {
+    const BFILE_LM_V1 = 'Fri, 18 Dec 2026 00:00:00 GMT';
+    const BFILE_LM_V1_ISO = '2026-12-18T00:00:00.000Z';
+    const BFILE_LM_V2 = 'Mon, 21 Dec 2026 01:00:00 GMT';
+    const BFILE_LM_V2_ISO = '2026-12-21T01:00:00.000Z';
+    const SIGMA_LM = 'Wed, 02 Sep 2026 04:27:57 GMT';
+    const SIGMA_LM_ISO = '2026-09-02T04:27:57.000Z';
+
+    const okBFile = (read: Awaited<ReturnType<OeisService['getBFile']>>) => {
+      expect(read.status).toBe('ok');
+      if (read.status !== 'ok') throw new Error('expected ok');
+      return read;
+    };
+
+    const sequenceTerms = (count: number) => Array.from({ length: count }, (_, i) => String(i + 1));
+
+    it('revalidates a cached b-file at +30 h after a newer record edit with If-Modified-Since -> 206, returning updated terms and bFileModified', async () => {
+      const file = rangedFile({
+        body: bFileText(sequenceTerms(45)),
+        etag: '"a105-v1"',
+        lastModified: BFILE_LM_V1,
+      });
+      let currentRecord = recordWith({
+        number: 105,
+        name: 'Polyominoes.',
+        link: ['<a href="/A000105/b000105.txt">Table of n, a(n) for n = 0..44</a>'],
+        time: '2026-12-18T00:00:00-05:00',
+      });
+      let recordLastModified = BFILE_LM_V1;
+
+      const h = harness([
+        (call) => {
+          const parsed = new URL(call.url);
+          if (parsed.hostname !== 'oeis.org') throw new Error(`unexpected ${call.url}`);
+          if (parsed.pathname === '/A000105/b000105.txt') return file.step(call);
+          if (parsed.pathname === '/A000105' && parsed.search === '?fmt=json') {
+            return new Response(recordBody(currentRecord), {
+              status: 200,
+              headers: {
+                'content-type': 'application/json',
+                'last-modified': recordLastModified,
+              },
+            });
+          }
+          throw new Error(`unhandled ${call.url}`);
+        },
+      ]);
+
+      h.clock.now = Date.parse('2026-12-20T00:00:00Z');
+      const firstBFile = okBFile(await h.service.getBFile('A000105', h.ctx));
+      expect(firstBFile).toMatchObject({ lastIndex: 44, bFileModified: BFILE_LM_V1_ISO });
+      const firstRecord = await h.service.getRecord('A000105', h.ctx);
+      expect(firstRecord?.bFileRange).toEqual({ first: 0, last: 44 });
+      expect(h.fetchCalls).toHaveLength(2);
+
+      // Extend the b-file to n = 0..59 and move the record's modified past the read time.
+      file.state.version = {
+        body: bFileText(sequenceTerms(60)),
+        etag: '"a105-v2"',
+        lastModified: BFILE_LM_V2,
+      };
+      currentRecord = recordWith({
+        number: 105,
+        name: 'Polyominoes.',
+        link: ['<a href="/A000105/b000105.txt">Table of n, a(n) for n = 0..59</a>'],
+        time: '2026-12-20T20:00:00-05:00',
+      });
+      recordLastModified = BFILE_LM_V2;
+
+      // Advance +30 h: record expires (>24 h), re-fetches, and expires the cached b-file head.
+      h.clock.now += 30 * HOUR;
+      const updatedRecord = await h.service.getRecord('A000105', h.ctx);
+      expect(updatedRecord?.bFileRange).toEqual({ first: 0, last: 59 });
+      expect(h.fetchCalls).toHaveLength(3);
+
+      const updatedBFile = okBFile(await h.service.getBFile('A000105', h.ctx));
+      expect(updatedBFile).toMatchObject({ lastIndex: 59, bFileModified: BFILE_LM_V2_ISO });
+      expect(updatedBFile.terms).toHaveLength(60);
+      expect(updatedBFile.terms.at(-1)).toEqual({ n: 59, value: '60' });
+      expect(h.fetchCalls).toHaveLength(4);
+      const revalidateCall = h.fetchCalls[3];
+      expect(revalidateCall?.headers.get('if-modified-since')).toBe(BFILE_LM_V1);
+      expect(revalidateCall?.headers.get('range')).toBe('bytes=0-1048575');
+      expect(revalidateCall?.headers.get('accept-encoding')).toBe('identity');
+
+      // Re-reading 1 h later serves from cache with no upstream call.
+      h.clock.now += HOUR;
+      expect(await h.service.getBFile('A000105', h.ctx)).toBe(updatedBFile);
+      expect(h.fetchCalls).toHaveLength(4);
+    });
+
+    it('refreshes fetchedAt, head TTL, and cached same-ETag later-page TTLs on 304 after a comment-only edit without refetching later pages or re-expiring on the same modified', async () => {
+      const sigma = rangedFile({
+        body: sigmaBFile(),
+        etag: SIGMA_ETAG,
+        lastModified: SIGMA_LM,
+      });
+      let recordCalls = 0;
+      let recordTime = '2026-12-19T12:00:00Z';
+
+      const h = harness([
+        (call) => {
+          const parsed = new URL(call.url);
+          if (parsed.hostname !== 'oeis.org') throw new Error(`unexpected ${call.url}`);
+          if (parsed.pathname === '/A000203/b000203.txt') return sigma.step(call);
+          if (parsed.pathname === '/A000203' && parsed.search === '?fmt=json') {
+            recordCalls++;
+            if (recordCalls >= 3) {
+              return new Response(null, { status: 304 });
+            }
+            return new Response(
+              recordBody(
+                recordWith({
+                  number: 203,
+                  name: 'a(n) = sigma(n).',
+                  link: ['<a href="/A000203/b000203.txt">Table of n, a(n) for n = 1..100000</a>'],
+                  time: recordTime,
+                }),
+              ),
+              {
+                status: 200,
+                headers: {
+                  'content-type': 'application/json',
+                  'last-modified': 'Mon, 21 Dec 2026 01:00:00 GMT',
+                },
+              },
+            );
+          }
+          throw new Error(`unhandled ${call.url}`);
+        },
+      ]);
+
+      const t0 = Date.parse('2026-12-20T00:00:00Z');
+      h.clock.now = t0;
+      // Read page 0 at t0 (expires t0 + 7d) and record at t0.
+      const page0 = okBFile(await h.service.getBFile('A000203', h.ctx));
+      expect(page0).toMatchObject({ bFileModified: SIGMA_LM_ISO, cut: true });
+      await h.service.getRecord('A000203', h.ctx);
+
+      // At t0 + 1d, read page 1 (cached under SIGMA_ETAG with original expiresAt = t0 + 8d).
+      h.clock.now = t0 + DAY;
+      const page1 = okBFile(await h.service.getBFile('A000203', h.ctx, { fromIndex: 99_990 }));
+      expect(page1).toMatchObject({ lastIndex: 100_000, bFileModified: SIGMA_LM_ISO, cut: false });
+      expect(h.fetchCalls).toHaveLength(3);
+
+      // At t0 + 30h, a comment-only edit moved record.modified to t0 + 25h; b-file is unchanged.
+      h.clock.now = t0 + 30 * HOUR;
+      recordTime = '2026-12-21T01:00:00Z';
+      await h.service.getRecord('A000203', h.ctx);
+      expect(h.fetchCalls).toHaveLength(4);
+
+      // Next b-file read revalidates page 0 with If-Modified-Since -> 304, refreshing fetchedAt,
+      // head TTL, and page 1 TTL to t0 + 30h + 7d without refetching page 1.
+      const revalidated = okBFile(
+        await h.service.getBFile('A000203', h.ctx, { fromIndex: 99_990 }),
+      );
+      expect(revalidated).toMatchObject({
+        lastIndex: 100_000,
+        bFileModified: SIGMA_LM_ISO,
+        cut: false,
+      });
+      expect(h.fetchCalls).toHaveLength(5);
+      expect(h.fetchCalls[4]?.headers.get('if-modified-since')).toBe(SIGMA_LM);
+      expect(h.fetchCalls[4]?.headers.get('range')).toBe('bytes=0-1048575');
+      expect(h.fetchCalls[4]?.headers.get('if-range')).toBeNull();
+
+      // At t0 + 55h (25h later), record revalidates (304) with the SAME modified (t0 + 25h <= fetchedAt t0 + 30h).
+      // Because fetchedAt moved to t0 + 30h on the 304, the b-file is NOT re-expired.
+      h.clock.now = t0 + 55 * HOUR;
+      await h.service.getRecord('A000203', h.ctx);
+      expect(h.fetchCalls).toHaveLength(6);
+      await h.service.getBFile('A000203', h.ctx, { fromIndex: 99_990 });
+      expect(h.fetchCalls).toHaveLength(6);
+
+      // At t0 + 8d + 1h (past page 1's original t0 + 8d expiry, inside refreshed t0 + 30h + 7d = t0 + 8d + 6h):
+      // page 1 is STILL cached (0 upstream calls).
+      h.clock.now = t0 + 8 * DAY + HOUR;
+      const stillCached = okBFile(
+        await h.service.getBFile('A000203', h.ctx, { fromIndex: 99_990 }),
+      );
+      expect(stillCached).toMatchObject({
+        lastIndex: 100_000,
+        bFileModified: SIGMA_LM_ISO,
+        cut: false,
+      });
+      expect(h.fetchCalls).toHaveLength(6);
+    });
+
+    it('renews an already-expired same-ETag later page on 304 without refetching it', async () => {
+      const sigma = rangedFile({
+        body: sigmaBFile(),
+        etag: SIGMA_ETAG,
+        lastModified: SIGMA_LM,
+      });
+      const h = harness([sigma.step]);
+
+      // Fetch page 0 and page 1 at t0 so both share expiresAt = t0 + 7d.
+      await h.service.getBFile('A000203', h.ctx);
+      await h.service.getBFile('A000203', h.ctx, { fromIndex: 99_990 });
+      expect(h.fetchCalls).toHaveLength(2);
+
+      // Advance past 7d so both page 0 and page 1 are expired in the LRU.
+      h.clock.now += 7 * DAY + HOUR;
+      const refreshed = okBFile(await h.service.getBFile('A000203', h.ctx, { fromIndex: 99_990 }));
+      expect(refreshed).toMatchObject({
+        lastIndex: 100_000,
+        bFileModified: SIGMA_LM_ISO,
+        cut: false,
+      });
+      // Only page 0 revalidated (304); page 1's TTL was renewed before locate() ran.
+      expect(h.fetchCalls).toHaveLength(3);
+      expect(h.fetchCalls[2]?.headers.get('if-modified-since')).toBe(SIGMA_LM);
+      expect(h.fetchCalls[2]?.headers.get('range')).toBe('bytes=0-1048575');
+    });
+
+    it('does not expire a b-file refreshed while an older getRecord request was in flight (stale-write race)', async () => {
+      const recordGate = Promise.withResolvers<void>();
+      const file = rangedFile({
+        body: fibonacciBFile,
+        etag: '"fib-v1"',
+        lastModified: BFILE_LM_V1,
+      });
+      const h = harness([
+        (call) => {
+          const parsed = new URL(call.url);
+          if (parsed.hostname !== 'oeis.org') throw new Error(`unexpected ${call.url}`);
+          if (parsed.pathname === '/A000045/b000045.txt') return file.step(call);
+          if (parsed.pathname === '/A000045' && parsed.search === '?fmt=json') {
+            return recordGate.promise.then(
+              () =>
+                new Response(recordBody(recordWith({ time: '2026-12-20T12:00:00Z' })), {
+                  status: 200,
+                  headers: { 'content-type': 'application/json' },
+                }),
+            );
+          }
+          throw new Error(`unhandled ${call.url}`);
+        },
+      ]);
+
+      // Record fetch starts at 12:00Z (will carry modified = 12:00Z).
+      h.clock.now = Date.parse('2026-12-20T12:00:00Z');
+      const pendingRecord = h.service.getRecord('A000045', h.ctx);
+
+      // Meanwhile b-file is freshly read at 13:00Z (fetchedAt = 13:00Z > modified 12:00Z).
+      h.clock.now = Date.parse('2026-12-20T13:00:00Z');
+      await h.service.getBFile('A000045', h.ctx);
+
+      // Older record fetch now settles: modified (12:00Z) <= fetchedAt (13:00Z) must NOT expire b-file.
+      recordGate.resolve();
+      await pendingRecord;
+      expect(h.fetchCalls).toHaveLength(2);
+
+      await h.service.getBFile('A000045', h.ctx);
+      expect(h.fetchCalls).toHaveLength(2);
+    });
+
+    it('preserves bFileModified when 304 omits Last-Modified, and updates it when 304 sends a newer Last-Modified', async () => {
+      const h = harness([
+        res(fibonacciBFile, { status: 200, headers: { 'last-modified': BFILE_LM_V1 } }),
+        res(null, { status: 304 }),
+        res(null, { status: 304, headers: { 'last-modified': BFILE_LM_V2 } }),
+        res(null, { status: 304 }),
+      ]);
+
+      const first = okBFile(await h.service.getBFile('A000045', h.ctx));
+      expect(first.bFileModified).toBe(BFILE_LM_V1_ISO);
+
+      // First 304 omits Last-Modified -> keeps BFILE_LM_V1.
+      h.clock.now += 7 * DAY;
+      const second = okBFile(await h.service.getBFile('A000045', h.ctx));
+      expect(second.bFileModified).toBe(BFILE_LM_V1_ISO);
+      expect(h.fetchCalls[1]?.headers.get('if-modified-since')).toBe(BFILE_LM_V1);
+
+      // Second 304 carries newer Last-Modified -> updates both bFileModified and stored validator.
+      h.clock.now += 7 * DAY;
+      const third = okBFile(await h.service.getBFile('A000045', h.ctx));
+      expect(third.bFileModified).toBe(BFILE_LM_V2_ISO);
+      expect(h.fetchCalls[2]?.headers.get('if-modified-since')).toBe(BFILE_LM_V1);
+
+      // Next expiry sends the updated Last-Modified.
+      h.clock.now += 7 * DAY;
+      await h.service.getBFile('A000045', h.ctx);
+      expect(h.fetchCalls[3]?.headers.get('if-modified-since')).toBe(BFILE_LM_V2);
+    });
+
+    it('expires cached b-files on fresh search rows and revalidated 304 records with modified > fetchedAt, never on cache hits or older/equal/missing modified', async () => {
+      const a45File = rangedFile({
+        body: fibonacciBFile,
+        etag: '"fib-v1"',
+        lastModified: BFILE_LM_V1,
+      });
+      const a105File = rangedFile({
+        body: bFileText(['1', '1', '1']),
+        etag: '"a105-v1"',
+        lastModified: BFILE_LM_V1,
+      });
+      let searchTime: string | undefined = 'Dec 19 2026 19:00:00'; // equals 2026-12-20T00:00:00Z
+      let recordStatus = 200;
+      const recordTime = '2026-12-25T12:00:00Z';
+
+      const h = harness([
+        (call) => {
+          const parsed = new URL(call.url);
+          if (parsed.hostname !== 'oeis.org') throw new Error(`unexpected ${call.url}`);
+          if (parsed.pathname === '/A000045/b000045.txt') return a45File.step(call);
+          if (parsed.pathname === '/A000105/b000105.txt') return a105File.step(call);
+          if (parsed.pathname === '/A000045' && parsed.search === '?fmt=json') {
+            if (recordStatus === 304) return new Response(null, { status: 304 });
+            return new Response(recordBody(recordWith({ time: recordTime })), {
+              status: 200,
+              headers: {
+                'content-type': 'application/json',
+                'last-modified': 'Fri, 25 Dec 2026 12:00:00 GMT',
+              },
+            });
+          }
+          if (parsed.pathname === '/search') {
+            const rawRow = capturedSearchRecords.A000045.replaceAll(
+              '%I A000045 M0692 N0256 #2594 Sep 23 2026 16:08:09',
+              searchTime === undefined ? '' : `%I A000045 M0692 N0256 #2595 ${searchTime}`,
+            );
+            return new Response(
+              searchPageText({
+                query: parsed.searchParams.get('q') ?? 'id:A000045',
+                status: 'Showing 1-1 of 1',
+                records: [rawRow],
+              }),
+              { status: 200 },
+            );
+          }
+          throw new Error(`unhandled ${call.url}`);
+        },
+      ]);
+
+      // Fetch both b-files at t0 = 2026-12-20T00:00:00Z.
+      h.clock.now = Date.parse('2026-12-20T00:00:00Z');
+      await h.service.getBFile('A000045', h.ctx);
+      await h.service.getBFile('A000105', h.ctx);
+      expect(h.fetchCalls).toHaveLength(2);
+
+      // Fresh searches with equal modified (=== fetchedAt), older modified, and no %I mark nothing.
+      await h.service.search({ q: 'equal', sort: 'relevance', start: 0 }, h.ctx);
+      searchTime = 'Dec 18 2026 12:00:00';
+      await h.service.search({ q: 'older', sort: 'relevance', start: 0 }, h.ctx);
+      searchTime = undefined;
+      await h.service.search({ q: 'no-i', sort: 'relevance', start: 0 }, h.ctx);
+      await h.service.getBFile('A000045', h.ctx);
+      expect(h.fetchCalls).toHaveLength(5);
+
+      // Fresh search with modified > fetchedAt (Dec 29 2026) expires A000045 at 0 search-time b-file requests.
+      searchTime = 'Dec 29 2026 10:00:00';
+      await h.service.search({ q: 'newer', sort: 'relevance', start: 0 }, h.ctx);
+      expect(h.fetchCalls).toHaveLength(6);
+      // A000105 was not in the search rows and stays fresh.
+      await h.service.getBFile('A000105', h.ctx);
+      expect(h.fetchCalls).toHaveLength(6);
+
+      // A000045 revalidates (304) with fetchedAt = Dec 20 00:30Z (still < Dec 29 row modified).
+      h.clock.now = Date.parse('2026-12-20T00:30:00Z');
+      await h.service.getBFile('A000045', h.ctx);
+      expect(h.fetchCalls).toHaveLength(7);
+      expect(h.fetchCalls[6]?.headers.get('if-modified-since')).toBe(BFILE_LM_V1);
+
+      // Cached search hit (still within 1 h TTL) marks nothing even though row.modified > fetchedAt.
+      await h.service.search({ q: 'newer', sort: 'relevance', start: 0 }, h.ctx);
+      await h.service.getBFile('A000045', h.ctx);
+      expect(h.fetchCalls).toHaveLength(7);
+
+      // Fetch record (modified Dec 25 > Dec 20 00:30Z) -> expires b-file, then revalidate b-file at Dec 20 01:00Z.
+      await h.service.getRecord('A000045', h.ctx);
+      h.clock.now = Date.parse('2026-12-20T01:00:00Z');
+      await h.service.getBFile('A000045', h.ctx);
+      expect(h.fetchCalls).toHaveLength(9);
+
+      // Cached record hit (within 24 h) marks nothing even though record.modified (Dec 25) > fetchedAt (Dec 20 01:00Z).
+      await h.service.getRecord('A000045', h.ctx);
+      await h.service.getBFile('A000045', h.ctx);
+      expect(h.fetchCalls).toHaveLength(9);
+
+      // After 24 h, record revalidates (304) carrying modified (Dec 25) > fetchedAt (Dec 20 01:00Z) -> expires b-file.
+      recordStatus = 304;
+      h.clock.now = Date.parse('2026-12-21T01:00:00Z');
+      await h.service.getRecord('A000045', h.ctx);
+      expect(h.fetchCalls).toHaveLength(10);
+      await h.service.getBFile('A000045', h.ctx);
+      expect(h.fetchCalls).toHaveLength(11);
+      expect(h.fetchCalls[10]?.headers.get('if-modified-since')).toBe(BFILE_LM_V1);
+    });
+
+    it('omits If-Modified-Since for heads without a parseable Last-Modified and fails unexpected 304 as non-retried upstream_unparseable', async () => {
+      // Missing Last-Modified and unparseable Last-Modified omit bFileModified and omit If-Modified-Since.
+      for (const headers of [
+        { 'content-type': 'text/plain' },
+        { 'content-type': 'text/plain', 'last-modified': 'not-a-valid-date' },
+      ] as Record<string, string>[]) {
+        const h = harness([
+          res(fibonacciBFile, { status: 200, headers }),
+          res(fibonacciBFile, { status: 200, headers }),
+        ]);
+        const first = okBFile(await h.service.getBFile('A000045', h.ctx));
+        expect(first).not.toHaveProperty('bFileModified');
+        h.clock.now += 7 * DAY;
+        const second = okBFile(await h.service.getBFile('A000045', h.ctx));
+        expect(second).not.toHaveProperty('bFileModified');
+        expect(h.fetchCalls).toHaveLength(2);
+        expect(h.fetchCalls[1]?.headers.has('if-modified-since')).toBe(false);
+      }
+
+      // Uncached 304 fails as upstream_unparseable in 1 attempt.
+      const uncached = harness([res(null, { status: 304 })]);
+      const uncachedErr = await caught(uncached.service.getBFile('A000045', uncached.ctx));
+      expect(uncachedErr).toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'upstream_unparseable' },
+      });
+      expect(uncached.fetchCalls).toHaveLength(1);
+
+      // Expired missing entry omits If-Modified-Since and fails unexpected 304 as upstream_unparseable.
+      const expiredMissing = harness([
+        res('<html>not found</html>', { status: 404 }),
+        res(null, { status: 304 }),
+      ]);
+      await expect(expiredMissing.service.getBFile('A388000', expiredMissing.ctx)).resolves.toEqual(
+        { status: 'missing' },
+      );
+      expiredMissing.clock.now += 7 * DAY;
+      const missingErr = await caught(
+        expiredMissing.service.getBFile('A388000', expiredMissing.ctx),
+      );
+      expect(missingErr).toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'upstream_unparseable' },
+      });
+      expect(expiredMissing.fetchCalls).toHaveLength(2);
+      expect(expiredMissing.fetchCalls[1]?.headers.has('if-modified-since')).toBe(false);
+
+      // Expired ok head without Last-Modified omits If-Modified-Since and fails unexpected 304 as upstream_unparseable.
+      const noLm = harness([res(fibonacciBFile, { status: 200 }), res(null, { status: 304 })]);
+      await noLm.service.getBFile('A000045', noLm.ctx);
+      noLm.clock.now += 7 * DAY;
+      const noLmErr = await caught(noLm.service.getBFile('A000045', noLm.ctx));
+      expect(noLmErr).toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'upstream_unparseable' },
+      });
+      expect(noLm.fetchCalls).toHaveLength(2);
+      expect(noLm.fetchCalls[1]?.headers.has('if-modified-since')).toBe(false);
+    });
+
+    it.each([
+      ['404', res('<html>not found</html>', { status: 404 })],
+      [
+        'synthesized b-file body',
+        res(synthesizedBFile('A000045', ['0', '1', '1']), { status: 200 }),
+      ],
+    ])(
+      'caches missing when revalidation with If-Modified-Since answers %s',
+      async (_label, removedStep) => {
+        const h = harness([
+          res(fibonacciBFile, { status: 200, headers: { 'last-modified': BFILE_LM_V1 } }),
+          removedStep,
+          res(fibonacciBFile, { status: 200, headers: { 'last-modified': BFILE_LM_V2 } }),
+        ]);
+        expect(okBFile(await h.service.getBFile('A000045', h.ctx)).bFileModified).toBe(
+          BFILE_LM_V1_ISO,
+        );
+
+        h.clock.now += 7 * DAY;
+        await expect(h.service.getBFile('A000045', h.ctx)).resolves.toEqual({ status: 'missing' });
+        expect(h.fetchCalls[1]?.headers.get('if-modified-since')).toBe(BFILE_LM_V1);
+
+        // Missing result is cached for 7 days.
+        h.clock.now += 7 * DAY - 1;
+        await expect(h.service.getBFile('A000045', h.ctx)).resolves.toEqual({ status: 'missing' });
+        expect(h.fetchCalls).toHaveLength(2);
+
+        // Once missing expires, refetch omits If-Modified-Since.
+        h.clock.now += 1;
+        expect(okBFile(await h.service.getBFile('A000045', h.ctx)).bFileModified).toBe(
+          BFILE_LM_V2_ISO,
+        );
+        expect(h.fetchCalls).toHaveLength(3);
+        expect(h.fetchCalls[2]?.headers.has('if-modified-since')).toBe(false);
+      },
+    );
+
+    it('forwards bFileModified across pageRead paths (seek, adjacent join, partial, unreached, skippedLine, firstMibOnly, and 200 page replacement)', async () => {
+      // Multi-page seek & adjacent-part join.
+      const sigma = rangedFile({ body: sigmaBFile(), etag: SIGMA_ETAG, lastModified: SIGMA_LM });
+      const h1 = harness([sigma.step]);
+      const sought = okBFile(await h1.service.getBFile('A000203', h1.ctx, { fromIndex: 99_990 }));
+      expect(sought.bFileModified).toBe(SIGMA_LM_ISO);
+      const joined = okBFile(
+        await h1.service.getBFile('A000203', h1.ctx, { fromIndex: 87_000, limit: 1000 }),
+      );
+      expect(joined.bFileModified).toBe(SIGMA_LM_ISO);
+
+      // Partial (nextPartUnavailable).
+      const h2 = harness([
+        rangedFile({ body: sigmaBFile(), etag: SIGMA_ETAG, lastModified: SIGMA_LM }).step,
+        res('forbidden', { status: 403 }),
+      ]);
+      const partialRead = okBFile(
+        await h2.service.getBFile('A000203', h2.ctx, { fromIndex: 87_000, limit: 1000 }),
+      );
+      expect(partialRead).toMatchObject({ nextPartUnavailable: true, bFileModified: SIGMA_LM_ISO });
+
+      // Unreached.
+      const { body: steppedBody, lastN } = steppedBFile();
+      const h3 = harness([
+        rangedFile({ body: steppedBody, etag: '"stepped"', lastModified: SIGMA_LM }).step,
+      ]);
+      const unreachedRead = okBFile(
+        await h3.service.getBFile('A000001', h3.ctx, { fromIndex: lastN - 20 }),
+      );
+      expect(unreachedRead).toMatchObject({ unreached: true, bFileModified: SIGMA_LM_ISO });
+
+      // Skipped long line.
+      const { body: longBody, longN } = longLineBFile();
+      const h4 = harness([
+        rangedFile({ body: longBody, etag: '"long"', lastModified: SIGMA_LM }).step,
+      ]);
+      const skippedRead = okBFile(
+        await h4.service.getBFile('A000001', h4.ctx, { fromIndex: longN }),
+      );
+      expect(skippedRead).toMatchObject({ skippedLine: true, bFileModified: SIGMA_LM_ISO });
+
+      // firstMibOnly (200 without Accept-Ranges).
+      const h5 = harness([
+        res(sigmaBFile(), {
+          status: 200,
+          headers: {
+            etag: SIGMA_ETAG,
+            'content-length': String(sigmaBFile().length),
+            'last-modified': SIGMA_LM,
+          },
+        }),
+      ]);
+      const firstMib = okBFile(await h5.service.getBFile('A000203', h5.ctx, { fromIndex: 99_990 }));
+      expect(firstMib).toMatchObject({ firstMibOnly: true, bFileModified: SIGMA_LM_ISO });
+
+      // 200 replacement during readPage updates fetchedAt, lastModified, and bFileModified.
+      const changing = rangedFile({
+        body: sigmaBFile(),
+        etag: SIGMA_ETAG,
+        lastModified: BFILE_LM_V1,
+      });
+      const h6 = harness([
+        changing.step,
+        (call) => {
+          changing.state.version = {
+            body: sigmaBFile().replaceAll('100000 246078', '100000 999999'),
+            etag: '"sigma-v2"',
+            lastModified: BFILE_LM_V2,
+          };
+          return changing.step(call);
+        },
+        changing.step,
+      ]);
+      const replaced = okBFile(await h6.service.getBFile('A000203', h6.ctx, { fromIndex: 99_990 }));
+      expect(replaced.bFileModified).toBe(BFILE_LM_V2_ISO);
+      h6.clock.now += 7 * DAY;
+      await h6.service.getBFile('A000203', h6.ctx);
+      expect(h6.fetchCalls.at(-1)?.headers.get('if-modified-since')).toBe(BFILE_LM_V2);
     });
   });
 });
@@ -1663,7 +2258,7 @@ describe('OeisService.getBFile past the first 1 MiB', () => {
       ]);
       const error = await caught(h.service.getBFile('A000203', h.ctx, { fromIndex: 99_990 }));
       expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
-      expect(error.data).toMatchObject({ reason: 'upstream_rate_limited', retryAfter: '120' });
+      expect(error.data).toMatchObject({ reason: 'upstream_rate_limited', retryAfter: 120 });
       expect(h.fetchCalls).toHaveLength(2);
       expect(h.fetchCalls[1]?.headers.get('if-range')).toBe(SIGMA_ETAG);
     });
@@ -2014,5 +2609,1580 @@ describe('process-wide service', () => {
     } finally {
       http.restore();
     }
+  });
+});
+
+describe('OeisService.readFile', () => {
+  const MIB = 1_048_576;
+  const FILE_LAST_MODIFIED = 'Mon, 07 Dec 2026 07:03:45 GMT';
+  const FILE_LAST_MODIFIED_ISO = '2026-12-07T07:03:45.000Z';
+  const FILE_ETAG = '"659d53d00f4dee0b1b63843d8bec02fb"';
+
+  const mustParse = (raw: string) => {
+    const parsed = parseOeisFileUrl(raw);
+    if (!parsed.ok) throw new Error(`Expected valid OEIS file URL: ${raw}`);
+    return parsed;
+  };
+
+  const PY_FILE = mustParse('https://oeis.org/A000105/a000105.py.txt');
+  const HTML_FILE = mustParse('https://oeis.org/A000108/a000108.html');
+  const LARGE_FILE = mustParse('https://oeis.org/A000040/a000040.txt');
+
+  const okFile = (read: FileRead) => {
+    expect(read.status).toBe('ok');
+    if (read.status !== 'ok') throw new Error(`Expected ok, got ${read.status}`);
+    return read;
+  };
+
+  interface RangedLinkedFile {
+    bytes: Uint8Array;
+    contentType?: string;
+    etag?: string;
+    lastModified?: string;
+    omitAcceptRanges?: boolean;
+  }
+
+  /**
+   * Simulates OEIS linked-file serving for both Go (Last-Modified only) and S3 (strong ETag +
+   * Last-Modified) backends, including Range, If-Range (exact match on ETag or Last-Modified),
+   * and If-Modified-Since -> 304.
+   */
+  function rangedLinkedFile(initial: RangedLinkedFile) {
+    const state = { ...initial };
+    const step: FetchStep = ({ headers }) => {
+      const contentType = state.contentType ?? 'text/plain; charset=utf-8';
+      const baseHeaders: Record<string, string> = {
+        'content-type': contentType,
+        ...(!state.omitAcceptRanges && { 'accept-ranges': 'bytes' }),
+        ...(state.etag !== undefined && { etag: state.etag }),
+        ...(state.lastModified !== undefined && { 'last-modified': state.lastModified }),
+      };
+
+      const ims = headers.get('if-modified-since');
+      if (ims !== null && state.lastModified !== undefined && ims === state.lastModified) {
+        return new Response(null, {
+          status: 304,
+          headers: { 'last-modified': state.lastModified },
+        });
+      }
+
+      const rangeMatch = /^bytes=(\d+)-(\d*)$/.exec(headers.get('range') ?? '');
+      const ifRange = headers.get('if-range');
+      const ifRangeMatches =
+        ifRange === null ||
+        (state.etag !== undefined && ifRange === state.etag) ||
+        (state.lastModified !== undefined && ifRange === state.lastModified);
+
+      if (!rangeMatch || !ifRangeMatches || state.bytes.byteLength === 0) {
+        return new Response(state.bytes, {
+          status: 200,
+          headers: { ...baseHeaders, 'content-length': String(state.bytes.byteLength) },
+        });
+      }
+
+      const start = Number(rangeMatch[1]);
+      if (start >= state.bytes.byteLength) {
+        return new Response('Invalid range', {
+          status: 416,
+          headers: { 'content-type': 'text/plain' },
+        });
+      }
+      const requestedEnd = rangeMatch[2] ? Number(rangeMatch[2]) : state.bytes.byteLength - 1;
+      const end = Math.min(requestedEnd, state.bytes.byteLength - 1);
+      return new Response(state.bytes.subarray(start, end + 1), {
+        status: 206,
+        headers: {
+          ...baseHeaders,
+          'content-length': String(end - start + 1),
+          'content-range': `bytes ${start}-${end}/${state.bytes.byteLength}`,
+        },
+      });
+    };
+    return { state, step };
+  }
+
+  describe('basic reads, headers, and caching', () => {
+    it('reads a Go-served text file (206, Last-Modified, no ETag), exposes ISO UTC modified, and caches for 7 d', async () => {
+      const sample = '# A000105\ndef A000105(n):\n    return n\n';
+      const bytes = new TextEncoder().encode(sample);
+      const file = rangedLinkedFile({ bytes, lastModified: FILE_LAST_MODIFIED });
+      const h = harness([file.step]);
+
+      const read = okFile(await h.service.readFile(PY_FILE, h.ctx));
+      expect(read).toEqual({
+        status: 'ok',
+        url: PY_FILE.url,
+        aNumber: 'A000105',
+        contentType: 'text/plain',
+        sizeInBytes: bytes.byteLength,
+        modified: FILE_LAST_MODIFIED_ISO,
+        offset: 0,
+        shownBytes: bytes.byteLength,
+        text: sample,
+      });
+      expect(read).not.toHaveProperty('nextOffset');
+      expect(h.fetchCalls).toHaveLength(1);
+      const [call] = h.fetchCalls;
+      expect(call?.url).toBe(PY_FILE.url);
+      expect(call?.init.redirect).toBe('manual');
+      expect(call?.headers.get('accept-encoding')).toBe('identity');
+      expect(call?.headers.get('range')).toBe(`bytes=0-${MIB - 1}`);
+      expect(call?.headers.get('user-agent')).toBe(USER_AGENT);
+
+      h.clock.now += 7 * DAY - 1;
+      const cached = okFile(await h.service.readFile(PY_FILE, h.ctx));
+      expect(cached.text).toBe(sample);
+      expect(h.fetchCalls).toHaveLength(1);
+    });
+
+    it('omits modified when Last-Modified is absent or unparseable, and sends no If-Modified-Since', async () => {
+      const bytes = new TextEncoder().encode('hello\n');
+      const h = harness([
+        res(bytes, {
+          status: 200,
+          headers: { 'content-type': 'text/plain', 'last-modified': 'not-a-valid-date' },
+        }),
+        res(bytes, { status: 200, headers: { 'content-type': 'text/plain' } }),
+      ]);
+      const first = okFile(await h.service.readFile(PY_FILE, h.ctx));
+      expect(first).not.toHaveProperty('modified');
+      expect(first).not.toHaveProperty('sizeInBytes');
+
+      h.clock.now += 7 * DAY;
+      const second = okFile(await h.service.readFile(PY_FILE, h.ctx));
+      expect(second).not.toHaveProperty('modified');
+      expect(h.fetchCalls).toHaveLength(2);
+      expect(h.fetchCalls[1]?.headers.has('if-modified-since')).toBe(false);
+    });
+  });
+
+  describe('404, Content-Type filtering, HTML interstitials, and binary sniff', () => {
+    it('classifies 404 as not_found even when body is text/html, and caches it for 1 h', async () => {
+      const h = harness([
+        res(htmlMaintenanceBody, {
+          status: 404,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+        res('now exists\n', { status: 200, headers: { 'content-type': 'text/plain' } }),
+      ]);
+      await expect(h.service.readFile(PY_FILE, h.ctx)).resolves.toEqual({ status: 'not_found' });
+      expect(h.fetchCalls).toHaveLength(1);
+
+      h.clock.now += HOUR - 1;
+      await expect(h.service.readFile(PY_FILE, h.ctx)).resolves.toEqual({ status: 'not_found' });
+      expect(h.fetchCalls).toHaveLength(1);
+
+      h.clock.now += 1;
+      const after = okFile(await h.service.readFile(PY_FILE, h.ctx));
+      expect(after.text).toBe('now exists\n');
+      expect(h.fetchCalls).toHaveLength(2);
+    });
+
+    it.each([
+      ['application/pdf', 'application/pdf'],
+      ['image/png', 'image/png'],
+      ['image/gif; charset=binary', 'image/gif'],
+      ['application/octet-stream', 'application/octet-stream'],
+      ['application/gzip', 'application/gzip'],
+      ['application/x-7z-compressed', 'application/x-7z-compressed'],
+      ['missing Content-Type', undefined],
+    ])(
+      'rejects disallowed media type (%s) unread by cancelling the body stream, and caches not_text for 7 d',
+      async (_label, header) => {
+        const pulled = { count: 0, cancelled: false };
+        const step: FetchStep = () => {
+          const stream = new ReadableStream<Uint8Array>(
+            {
+              pull(controller) {
+                pulled.count++;
+                controller.enqueue(new Uint8Array(65_536));
+              },
+              cancel() {
+                pulled.cancelled = true;
+              },
+            },
+            { highWaterMark: 0 },
+          );
+          return new Response(stream, {
+            status: 206,
+            headers: {
+              ...(header !== undefined && { 'content-type': header }),
+              'content-range': 'bytes 0-65535/65536',
+            },
+          });
+        };
+        const h = harness([step]);
+        const expectedType =
+          header === undefined ? 'unknown' : (header.split(';')[0]?.trim().toLowerCase() ?? '');
+        await expect(h.service.readFile(PY_FILE, h.ctx)).resolves.toEqual({
+          status: 'not_text',
+          contentType: expectedType,
+        });
+        expect(pulled.cancelled).toBe(true);
+        expect(pulled.count).toBe(0);
+
+        h.clock.now += 7 * DAY - 1;
+        await expect(h.service.readFile(PY_FILE, h.ctx)).resolves.toEqual({
+          status: 'not_text',
+          contentType: expectedType,
+        });
+        expect(h.fetchCalls).toHaveLength(1);
+      },
+    );
+
+    it.each([
+      'text/plain; charset=utf-8',
+      'text/csv',
+      'text/x-python',
+      'application/json; charset=utf-8',
+      'application/xml',
+      'application/javascript',
+      'application/ecmascript',
+      'application/x-javascript',
+      'application/x-sh',
+      'application/x-tex',
+      'application/x-latex',
+      'application/x-perl',
+      'application/toml',
+      'application/yaml',
+      'application/x-yaml',
+      'application/ld+json',
+      'application/atom+xml',
+      'application/xhtml+xml',
+    ])('allows media type %s on a non-HTML path', async (header) => {
+      const h = harness([res('ok\n', { status: 200, headers: { 'content-type': header } })]);
+      const read = okFile(await h.service.readFile(PY_FILE, h.ctx));
+      expect(read.contentType).toBe(header.split(';')[0]?.trim().toLowerCase());
+      expect(read.text).toBe('ok\n');
+    });
+
+    it('allows text/html on an HTML path (.html/.htm/.xhtml/.shtml)', async () => {
+      const body = '<html><body>A000108</body></html>\n';
+      const h = harness([
+        res(body, {
+          status: 206,
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'content-range': `bytes 0-${body.length - 1}/${body.length}`,
+            'last-modified': FILE_LAST_MODIFIED,
+          },
+        }),
+      ]);
+      const read = okFile(await h.service.readFile(HTML_FILE, h.ctx));
+      expect(read).toMatchObject({
+        status: 'ok',
+        aNumber: 'A000108',
+        contentType: 'text/html',
+        text: body,
+      });
+    });
+
+    it('fails text/html on a non-HTML path as retryable upstream_unparseable (uncached, unread)', async () => {
+      vi.useFakeTimers();
+      try {
+        let cancels = 0;
+        const htmlStep: FetchStep = () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              pull(controller) {
+                controller.enqueue(new TextEncoder().encode(htmlMaintenanceBody));
+                controller.close();
+              },
+              cancel() {
+                cancels++;
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } },
+          );
+        const h = harness([htmlStep]);
+        const error = await caught(withBackoff(h.service.readFile(PY_FILE, h.ctx)));
+        expect(error).toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { reason: 'upstream_unparseable', retryAttempts: 3 },
+        });
+        expect(h.fetchCalls).toHaveLength(3);
+        expect(cancels).toBe(3);
+
+        // Uncached: a subsequent healthy response succeeds immediately.
+        const recovered = harness([
+          htmlStep,
+          htmlStep,
+          res('fixed\n', { status: 200, headers: { 'content-type': 'text/plain' } }),
+        ]);
+        const read = okFile(await withBackoff(recovered.service.readFile(PY_FILE, recovered.ctx)));
+        expect(read.text).toBe('fixed\n');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('rejects a NUL byte inside the first 8,192 bytes as not_text (cached 7 d), but accepts NUL at byte 8,192', async () => {
+      const nulInside = new Uint8Array(9_000).fill(0x61);
+      nulInside[8_191] = 0x00;
+      const h1 = harness([
+        res(nulInside, { status: 200, headers: { 'content-type': 'text/plain; charset=utf-8' } }),
+      ]);
+      await expect(h1.service.readFile(PY_FILE, h1.ctx)).resolves.toEqual({
+        status: 'not_text',
+        contentType: 'text/plain',
+        binary: true,
+      });
+      h1.clock.now += 7 * DAY - 1;
+      await expect(h1.service.readFile(PY_FILE, h1.ctx)).resolves.toEqual({
+        status: 'not_text',
+        contentType: 'text/plain',
+        binary: true,
+      });
+      expect(h1.fetchCalls).toHaveLength(1);
+
+      const nulAfter = new Uint8Array(9_000).fill(0x61);
+      nulAfter[8_192] = 0x00;
+      const h2 = harness([
+        res(nulAfter, { status: 200, headers: { 'content-type': 'text/plain; charset=utf-8' } }),
+      ]);
+      const ok = okFile(await h2.service.readFile(PY_FILE, h2.ctx));
+      expect(ok.shownBytes).toBe(9_000);
+    });
+  });
+
+  describe('raw-byte LRU charging', () => {
+    it('charges raw bytes plus small overhead (~1 MiB, never ~32 MiB JSON expansion)', () => {
+      const charge = fileChunkCharge(MIB, 80);
+      expect(charge).toBeGreaterThan(MIB);
+      expect(charge).toBeLessThan(MIB + 1_024);
+    });
+
+    it('keeps five distinct 1 MiB files resident in the 64 MiB cache, and evicts past 64 MiB', async () => {
+      const chunk = new Uint8Array(MIB).fill(0x61);
+      const bodies = new Map<string, Uint8Array>();
+      const h = harness([
+        (call) => {
+          const parsed = new URL(call.url);
+          if (parsed.origin !== 'https://oeis.org') throw new Error(`unexpected ${call.url}`);
+          const bytes = bodies.get(parsed.pathname);
+          if (!bytes) return new Response('missing', { status: 404 });
+          return new Response(bytes, {
+            status: 206,
+            headers: {
+              'content-type': 'text/plain',
+              'content-range': `bytes 0-${bytes.byteLength - 1}/${bytes.byteLength}`,
+            },
+          });
+        },
+      ]);
+
+      // 5 distinct 1 MiB files (~5 MiB raw; would be ~162 MiB under JSON heapCharge and evict #1).
+      const five = Array.from({ length: 5 }, (_, i) =>
+        mustParse(`https://oeis.org/A000105/chunk_${i}.txt`),
+      );
+      for (const target of five) {
+        bodies.set(new URL(target.url).pathname, chunk);
+        await h.service.readFile(target, h.ctx, { limit: 16 });
+      }
+      expect(h.fetchCalls).toHaveLength(5);
+      for (const target of five) {
+        await h.service.readFile(target, h.ctx, { limit: 16 });
+      }
+      expect(h.fetchCalls).toHaveLength(5);
+
+      // Filling past 64 MiB (64 more 1 MiB files) evicts the earliest entry.
+      for (let i = 5; i < 69; i++) {
+        const target = mustParse(`https://oeis.org/A000105/chunk_${i}.txt`);
+        bodies.set(new URL(target.url).pathname, chunk);
+        await h.service.readFile(target, h.ctx, { limit: 16 });
+      }
+      expect(h.fetchCalls).toHaveLength(69);
+      await h.service.readFile(five[0]!, h.ctx, { limit: 16 });
+      expect(h.fetchCalls).toHaveLength(70);
+    });
+  });
+
+  describe('multi-part files (>1 MiB), If-Range, and firstMibOnly', () => {
+    function makeLargeAscii(totalBytes: number): Uint8Array {
+      const buf = new Uint8Array(totalBytes);
+      // 64-byte lines with deterministic byte content and trailing LF.
+      const lineLen = 64;
+      for (let pos = 0; pos < totalBytes; pos += lineLen) {
+        const line = `${String(pos).padStart(10, '0')}:${'x'.repeat(lineLen - 12)}\n`;
+        const encoded = new TextEncoder().encode(line);
+        const take = Math.min(encoded.byteLength, totalBytes - pos);
+        buf.set(encoded.subarray(0, take), pos);
+      }
+      return buf;
+    }
+
+    it('reads across part 0 and part 1 using strong ETag If-Range and caches part 1', async () => {
+      const total = MIB + 250_000;
+      const bytes = makeLargeAscii(total);
+      const file = rangedLinkedFile({ bytes, etag: FILE_ETAG, lastModified: FILE_LAST_MODIFIED });
+      const h = harness([file.step]);
+
+      // Cross the 1 MiB boundary in one call (part 0 + part 1).
+      const cross = okFile(
+        await h.service.readFile(LARGE_FILE, h.ctx, { offset: MIB - 128, limit: 256 }),
+      );
+      expect(cross.offset).toBe(MIB - 128);
+      expect(cross.shownBytes).toBe(256);
+      expect(cross.nextOffset).toBe(MIB + 128);
+      expect(cross.sizeInBytes).toBe(total);
+      expect(cross.text).toBe(new TextDecoder().decode(bytes.subarray(MIB - 128, MIB + 128)));
+      expect(h.fetchCalls).toHaveLength(2);
+      expect(h.fetchCalls[0]?.headers.get('range')).toBe(`bytes=0-${MIB - 1}`);
+      expect(h.fetchCalls[1]?.headers.get('range')).toBe(`bytes=${MIB}-${total - 1}`);
+      expect(h.fetchCalls[1]?.headers.get('if-range')).toBe(FILE_ETAG);
+
+      // Reading deeper inside part 1 hits cache (0 new requests).
+      const tail = okFile(
+        await h.service.readFile(LARGE_FILE, h.ctx, { offset: total - 64, limit: 200 }),
+      );
+      expect(tail.shownBytes).toBe(64);
+      expect(tail).not.toHaveProperty('nextOffset');
+      expect(tail.text).toBe(new TextDecoder().decode(bytes.subarray(total - 64, total)));
+      expect(h.fetchCalls).toHaveLength(2);
+    });
+
+    it('pages >1 MiB files with Last-Modified-only If-Range when ETag is absent or weak', async () => {
+      const total = MIB + 10_000;
+      const bytes = makeLargeAscii(total);
+      for (const etag of [undefined, `W/${FILE_ETAG}`]) {
+        const file = rangedLinkedFile({
+          bytes,
+          ...(etag !== undefined && { etag }),
+          lastModified: FILE_LAST_MODIFIED,
+        });
+        const h = harness([file.step]);
+        const read = okFile(
+          await h.service.readFile(LARGE_FILE, h.ctx, { offset: MIB + 64, limit: 128 }),
+        );
+        expect(read.shownBytes).toBe(128);
+        expect(read.text).toBe(new TextDecoder().decode(bytes.subarray(MIB + 64, MIB + 192)));
+        expect(h.fetchCalls).toHaveLength(2);
+        expect(h.fetchCalls[1]?.headers.get('if-range')).toBe(FILE_LAST_MODIFIED);
+      }
+    });
+
+    it('restarts cleanly from the new version on a 200 file change during required startPart', async () => {
+      const v1 = makeLargeAscii(MIB + 5_000);
+      const v2 = new Uint8Array(MIB + 6_000).fill(0x5a);
+      v2[MIB + 127] = 0x0a;
+      const v2Etag = '"v2-etag"';
+      const file = rangedLinkedFile({
+        bytes: v1,
+        etag: FILE_ETAG,
+        lastModified: FILE_LAST_MODIFIED,
+      });
+      const h = harness([
+        file.step,
+        (call) => {
+          file.state.bytes = v2;
+          file.state.etag = v2Etag;
+          return file.step(call);
+        },
+        file.step,
+      ]);
+
+      await h.service.readFile(LARGE_FILE, h.ctx, { offset: 0, limit: 64 });
+      const read = okFile(await h.service.readFile(LARGE_FILE, h.ctx, { offset: MIB, limit: 256 }));
+      expect(read.sizeInBytes).toBe(v2.byteLength);
+      expect(read.shownBytes).toBe(128);
+      expect(read.text).toBe(`${'Z'.repeat(127)}\n`);
+      expect(h.fetchCalls.map((call) => call.headers.get('if-range'))).toEqual([
+        null,
+        FILE_ETAG,
+        v2Etag,
+      ]);
+    });
+
+    it('handles a 200 file change that shrinks the file past offset without a second request', async () => {
+      const v1 = makeLargeAscii(MIB + 5_000);
+      const small = new TextEncoder().encode('shrunk\n');
+      const file = rangedLinkedFile({
+        bytes: v1,
+        etag: FILE_ETAG,
+        lastModified: FILE_LAST_MODIFIED,
+      });
+      const h = harness([
+        file.step,
+        (call) => {
+          file.state.bytes = small;
+          file.state.etag = '"shrunk"';
+          return file.step(call);
+        },
+      ]);
+      await h.service.readFile(LARGE_FILE, h.ctx, { offset: 0, limit: 64 });
+      const read = okFile(await h.service.readFile(LARGE_FILE, h.ctx, { offset: MIB, limit: 64 }));
+      expect(read).toMatchObject({
+        status: 'ok',
+        sizeInBytes: small.byteLength,
+        offset: MIB,
+        shownBytes: 0,
+        pastEnd: true,
+        text: '',
+      });
+      expect(read).not.toHaveProperty('nextOffset');
+      expect(h.fetchCalls).toHaveLength(2);
+    });
+
+    it('rejects a 206 part mismatch (range, ETag, or Last-Modified) without retrying and drops the head', async () => {
+      const total = MIB + 10_000;
+      const bytes = makeLargeAscii(total);
+      const cases: [string, RangedLinkedFile, (headers: Headers) => void][] = [
+        [
+          'wrong Content-Range',
+          { bytes, etag: FILE_ETAG },
+          (headers) => headers.set('content-range', `bytes ${MIB}-${total - 2}/${total}`),
+        ],
+        [
+          'mismatched ETag',
+          { bytes, etag: FILE_ETAG },
+          (headers) => headers.set('etag', '"different-etag"'),
+        ],
+        [
+          'mismatched Last-Modified',
+          { bytes, lastModified: FILE_LAST_MODIFIED },
+          (headers) => headers.set('last-modified', 'Tue, 08 Dec 2026 00:00:00 GMT'),
+        ],
+      ];
+
+      for (const [_label, cfg, mutate] of cases) {
+        const file = rangedLinkedFile(cfg);
+        const badPart: FetchStep = async (call) => {
+          const answer = await file.step(call);
+          const headers = new Headers(answer.headers);
+          mutate(headers);
+          return new Response(answer.body, { status: answer.status, headers });
+        };
+        const h = harness([file.step, badPart, file.step]);
+        const error = await caught(
+          h.service.readFile(LARGE_FILE, h.ctx, { offset: MIB, limit: 64 }),
+        );
+        expect(error).toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { reason: 'upstream_unparseable', retryable: false },
+        });
+        expect(h.fetchCalls).toHaveLength(2);
+
+        // Next call must re-read part 0 because the bad head was dropped.
+        const recovered = okFile(
+          await h.service.readFile(LARGE_FILE, h.ctx, { offset: MIB, limit: 64 }),
+        );
+        expect(recovered.shownBytes).toBe(64);
+        expect(h.fetchCalls.map((call) => call.headers.get('range'))).toEqual([
+          `bytes=0-${MIB - 1}`,
+          `bytes=${MIB}-${total - 1}`,
+          `bytes=0-${MIB - 1}`,
+          `bytes=${MIB}-${total - 1}`,
+        ]);
+      }
+    });
+
+    it.each([
+      [
+        '200 without Accept-Ranges',
+        (bytes: Uint8Array) =>
+          res(bytes, {
+            status: 200,
+            headers: {
+              'content-type': 'text/plain',
+              'content-length': String(bytes.byteLength),
+              etag: FILE_ETAG,
+            },
+          }),
+      ],
+      [
+        '206 with neither strong ETag nor Last-Modified',
+        (bytes: Uint8Array) =>
+          res(bytes.subarray(0, MIB), {
+            status: 206,
+            headers: {
+              'content-type': 'text/plain',
+              'content-range': `bytes 0-${MIB - 1}/${bytes.byteLength}`,
+              etag: `W/${FILE_ETAG}`,
+            },
+          }),
+      ],
+    ])('falls back to firstMibOnly on >1 MiB file served as %s', async (_label, makeStep) => {
+      const bytes = makeLargeAscii(MIB + 10_000);
+      const h = harness([makeStep(bytes)]);
+
+      const first = okFile(await h.service.readFile(LARGE_FILE, h.ctx, { offset: 0, limit: 128 }));
+      expect(first.firstMibOnly).toBe(true);
+      expect(first.shownBytes).toBe(128);
+      expect(first.nextOffset).toBe(128);
+
+      const atCap = okFile(
+        await h.service.readFile(LARGE_FILE, h.ctx, { offset: MIB - 64, limit: 256 }),
+      );
+      expect(atCap.firstMibOnly).toBe(true);
+      expect(atCap.shownBytes).toBe(64);
+      expect(atCap).not.toHaveProperty('nextOffset');
+
+      const pastCap = okFile(
+        await h.service.readFile(LARGE_FILE, h.ctx, { offset: MIB, limit: 128 }),
+      );
+      expect(pastCap).toMatchObject({
+        status: 'ok',
+        firstMibOnly: true,
+        offset: MIB,
+        shownBytes: 0,
+        text: '',
+      });
+      expect(pastCap).not.toHaveProperty('nextOffset');
+      expect(pastCap).not.toHaveProperty('pastEnd');
+
+      const pastEof = okFile(
+        await h.service.readFile(LARGE_FILE, h.ctx, { offset: bytes.byteLength, limit: 128 }),
+      );
+      expect(pastEof).toMatchObject({
+        status: 'ok',
+        firstMibOnly: true,
+        pastEnd: true,
+        shownBytes: 0,
+        text: '',
+      });
+      expect(h.fetchCalls).toHaveLength(1);
+    });
+  });
+
+  describe('optional startPart + 1 degradation vs caller abort', () => {
+    const bytes = (() => {
+      const buf = new Uint8Array(MIB + 4_096).fill(0x61);
+      buf[MIB - 1] = 0x0a;
+      return buf;
+    })();
+
+    it('keeps startPart slice with nextOffset and nextPartUnavailable on transient 503', async () => {
+      vi.useFakeTimers();
+      try {
+        const file = rangedLinkedFile({ bytes, etag: FILE_ETAG });
+        const h = harness([file.step, res('busy', { status: 503 })]);
+        const read = okFile(
+          await withBackoff(
+            h.service.readFile(LARGE_FILE, h.ctx, { offset: MIB - 100, limit: 200 }),
+          ),
+        );
+        expect(read).toMatchObject({
+          status: 'ok',
+          offset: MIB - 100,
+          shownBytes: 100,
+          nextOffset: MIB,
+          nextPartUnavailable: true,
+        });
+        expect(read.text).toBe(`${'a'.repeat(99)}\n`);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('keeps startPart snapshot on 200 file change during optional startPart + 1 and caches new head', async () => {
+      const file = rangedLinkedFile({ bytes, etag: FILE_ETAG });
+      const replacement = new TextEncoder().encode('replaced\n');
+      const h = harness([
+        file.step,
+        (call) => {
+          file.state.bytes = replacement;
+          file.state.etag = '"v2"';
+          return file.step(call);
+        },
+      ]);
+      const read = okFile(
+        await h.service.readFile(LARGE_FILE, h.ctx, { offset: MIB - 100, limit: 200 }),
+      );
+      expect(read).toMatchObject({
+        status: 'ok',
+        offset: MIB - 100,
+        shownBytes: 100,
+        nextOffset: MIB,
+        nextPartUnavailable: true,
+      });
+      // Replacement is already cached for the next call.
+      const next = okFile(await h.service.readFile(LARGE_FILE, h.ctx, { offset: 0, limit: 64 }));
+      expect(next.text).toBe('replaced\n');
+      expect(h.fetchCalls).toHaveLength(2);
+    });
+
+    it('rethrows caller abort during optional startPart + 1 instead of degrading', async () => {
+      const file = rangedLinkedFile({ bytes, etag: FILE_ETAG });
+      const partStarted = Promise.withResolvers<void>();
+      const h = harness([
+        file.step,
+        (call) => {
+          partStarted.resolve();
+          return hang(call.init.signal);
+        },
+      ]);
+      const controller = new AbortController();
+      const pending = h.service
+        .readFile(LARGE_FILE, createMockContext({ signal: controller.signal }), {
+          offset: MIB - 100,
+          limit: 200,
+        })
+        .then(
+          () => ({ error: undefined }),
+          (error: unknown) => ({ error }),
+        );
+      await partStarted.promise;
+      const reason = new Error('caller cancelled');
+      controller.abort(reason);
+      const { error } = await pending;
+      expect(error).toBe(reason);
+      expect(error).not.toBeInstanceOf(McpError);
+    });
+  });
+
+  describe('If-Modified-Since revalidation and record/search invalidation', () => {
+    it('revalidates stale head with If-Modified-Since -> 304 and refreshes both head and cached later-part TTLs', async () => {
+      const total = MIB + 1_024;
+      const bytes = new Uint8Array(total).fill(0x62);
+      const file = rangedLinkedFile({ bytes, etag: FILE_ETAG, lastModified: FILE_LAST_MODIFIED });
+      const h = harness([file.step]);
+
+      // Fetch part 0 at t=0, part 1 at t=1 day.
+      await h.service.readFile(LARGE_FILE, h.ctx, { offset: 0, limit: 64 });
+      h.clock.now += DAY;
+      await h.service.readFile(LARGE_FILE, h.ctx, { offset: MIB, limit: 64 });
+      expect(h.fetchCalls).toHaveLength(2);
+
+      // At t=7 days: part 0 is stale; revalidating returns 304 and refreshes part 1 TTL to t+14d.
+      h.clock.now += 6 * DAY;
+      const revalidated = okFile(
+        await h.service.readFile(LARGE_FILE, h.ctx, { offset: 0, limit: 64 }),
+      );
+      expect(revalidated.shownBytes).toBe(64);
+      expect(h.fetchCalls).toHaveLength(3);
+      expect(h.fetchCalls[2]?.headers.get('if-modified-since')).toBe(FILE_LAST_MODIFIED);
+
+      // At t=10 days (past part 1's original t=8d expiry, inside refreshed t=14d): 0 requests!
+      h.clock.now += 3 * DAY;
+      const part1StillFresh = okFile(
+        await h.service.readFile(LARGE_FILE, h.ctx, { offset: MIB, limit: 64 }),
+      );
+      expect(part1StillFresh.shownBytes).toBe(64);
+      expect(h.fetchCalls).toHaveLength(3);
+    });
+
+    it('fails an uncached 304 as upstream_unparseable', async () => {
+      vi.useFakeTimers();
+      try {
+        const h = harness([res(null, { status: 304 })]);
+        const error = await caught(withBackoff(h.service.readFile(PY_FILE, h.ctx)));
+        expect(error).toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { reason: 'upstream_unparseable' },
+        });
+        expect(h.fetchCalls).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('trims a split trailing UTF-8 sequence at the 1 MiB boundary under firstMibOnly', async () => {
+      const prefix = new Uint8Array(MIB - 2).fill(0x61); // 'a'
+      const emoji = new TextEncoder().encode('😀'); // 4 bytes: straddles 1 MiB cut (2 bytes in, 2 past)
+      const body = new Uint8Array(MIB + 2);
+      body.set(prefix, 0);
+      body.set(emoji, MIB - 2);
+      const h = harness([
+        res(body, {
+          status: 200,
+          headers: { 'content-type': 'text/plain; charset=utf-8' },
+        }),
+      ]);
+      const read = okFile(
+        await h.service.readFile(LARGE_FILE, h.ctx, { offset: MIB - 10, limit: 100 }),
+      );
+      expect(read.firstMibOnly).toBe(true);
+      expect(read.nextOffset).toBeUndefined();
+      expect(read.text).toBe('aaaaaaaa');
+      expect(read.shownBytes).toBe(8);
+      expect(read.text).not.toContain('\uFFFD');
+    });
+
+    it('expires cached files for an A-number on fresh getRecord (200/304) and fresh search when modified > fetchedAt, never on cache hits or older modified', async () => {
+      const v1 = new TextEncoder().encode('version 1\n');
+      const v2 = new TextEncoder().encode('version 2\n');
+      const a105File = rangedLinkedFile({ bytes: v1, lastModified: FILE_LAST_MODIFIED });
+      const a108File = rangedLinkedFile({
+        bytes: new TextEncoder().encode('<html>other</html>\n'),
+        contentType: 'text/html; charset=utf-8',
+        lastModified: FILE_LAST_MODIFIED,
+      });
+
+      const a105Record = (time: string) => recordWith({ number: 105, name: 'Polyominoes', time });
+      let recordTime = '2026-12-28T00:00:00Z';
+      let searchRecordTime = 'Dec 28 2026 00:00:00';
+
+      const h = harness([
+        (call) => {
+          const parsed = new URL(call.url);
+          if (parsed.origin !== 'https://oeis.org') throw new Error(`unexpected ${call.url}`);
+          if (parsed.pathname === '/A000105/a000105.py.txt') return a105File.step(call);
+          if (parsed.pathname === '/A000108/a000108.html') return a108File.step(call);
+          if (parsed.pathname === '/A000105' && parsed.search === '?fmt=json') {
+            return new Response(recordBody(a105Record(recordTime)), {
+              status: 200,
+              headers: {
+                'content-type': 'application/json',
+                'last-modified': 'Mon, 28 Dec 2026 00:00:00 GMT',
+              },
+            });
+          }
+          if (parsed.pathname === '/search') {
+            const page = searchPageText({
+              query: 'id:A000105',
+              status: 'Showing 1-1 of 1',
+              records: [
+                capturedSearchRecords.A000045.replaceAll('A000045', 'A000105').replaceAll(
+                  'Sep 23 2026 16:08:09',
+                  searchRecordTime,
+                ),
+              ],
+            });
+            return new Response(page, { status: 200 });
+          }
+          throw new Error(`unhandled ${call.url}`);
+        },
+      ]);
+
+      // Start clock at 2026-12-27T00:00:00Z.
+      h.clock.now = Date.parse('2026-12-27T00:00:00Z');
+      expect(okFile(await h.service.readFile(PY_FILE, h.ctx)).text).toBe('version 1\n');
+      expect(okFile(await h.service.readFile(HTML_FILE, h.ctx)).text).toBe('<html>other</html>\n');
+      expect(h.fetchCalls).toHaveLength(2);
+
+      // Fresh record with OLDER modified (<= fetchedAt) marks nothing.
+      recordTime = '2026-12-26T12:00:00Z';
+      await h.service.getRecord('A000105', h.ctx);
+      expect(okFile(await h.service.readFile(PY_FILE, h.ctx)).text).toBe('version 1\n');
+      expect(h.fetchCalls).toHaveLength(3);
+
+      // Advance 25 h so record re-fetches, now with modified > fetchedAt (2026-12-28T12:00:00Z).
+      h.clock.now = Date.parse('2026-12-28T01:00:00Z');
+      recordTime = '2026-12-28T12:00:00Z';
+      a105File.state.bytes = v2;
+      a105File.state.lastModified = 'Mon, 28 Dec 2026 12:00:00 GMT';
+      await h.service.getRecord('A000105', h.ctx);
+      expect(h.fetchCalls).toHaveLength(4);
+
+      // A000108's file was NOT expired (different A-number).
+      await h.service.readFile(HTML_FILE, h.ctx);
+      expect(h.fetchCalls).toHaveLength(4);
+
+      // A000105's file WAS expired: revalidates with If-Modified-Since and returns v2.
+      const updated = okFile(await h.service.readFile(PY_FILE, h.ctx));
+      expect(updated.text).toBe('version 2\n');
+      expect(h.fetchCalls).toHaveLength(5);
+      expect(h.fetchCalls[4]?.headers.get('if-modified-since')).toBe(FILE_LAST_MODIFIED);
+
+      // Advance past recordTime so cached record hit must NOT expire the freshly fetched file.
+      h.clock.now = Date.parse('2026-12-28T13:00:00Z');
+      await h.service.getRecord('A000105', h.ctx); // cache hit
+      await h.service.readFile(PY_FILE, h.ctx);
+      expect(h.fetchCalls).toHaveLength(5);
+
+      // Fresh search row with newer modified (Dec 29 2026) expires A000105's file at 0 search-time file calls.
+      searchRecordTime = 'Dec 29 2026 10:00:00';
+      await h.service.search({ q: 'id:A000105', sort: 'relevance', start: 0 }, h.ctx);
+      expect(h.fetchCalls).toHaveLength(6);
+
+      // Revalidation answers 304 (file unchanged), refreshing fetchedAt within the 1h search TTL
+      // while the cached search row's modified (Dec 29) still exceeds fetchedAt (Dec 28 13:30Z).
+      h.clock.now = Date.parse('2026-12-28T13:30:00Z');
+      const revalidated = okFile(await h.service.readFile(PY_FILE, h.ctx));
+      expect(revalidated.text).toBe('version 2\n');
+      expect(h.fetchCalls).toHaveLength(7);
+      expect(h.fetchCalls[6]?.headers.get('if-modified-since')).toBe(
+        'Mon, 28 Dec 2026 12:00:00 GMT',
+      );
+
+      // Cache-hit search (still within 1h) does NOT re-expire the file even though row.modified > fetchedAt.
+      await h.service.search({ q: 'id:A000105', sort: 'relevance', start: 0 }, h.ctx);
+      await h.service.readFile(PY_FILE, h.ctx);
+      expect(h.fetchCalls).toHaveLength(7);
+    });
+
+    it('expires cached not_found and ok files when a revalidated getRecord (304) carries modified > fetchedAt', async () => {
+      const missingTarget = mustParse('https://oeis.org/A000105/new_file.txt');
+      let fileExists = false;
+      let recordCalls = 0;
+
+      const h = harness([
+        (call) => {
+          const parsed = new URL(call.url);
+          if (parsed.origin !== 'https://oeis.org') throw new Error(`unexpected ${call.url}`);
+          if (parsed.pathname === '/A000105' && parsed.search === '?fmt=json') {
+            recordCalls++;
+            if (recordCalls === 1) {
+              return new Response(
+                recordBody(
+                  recordWith({ number: 105, name: 'Polyominoes', time: '2026-12-28T12:00:00Z' }),
+                ),
+                {
+                  status: 200,
+                  headers: {
+                    'content-type': 'application/json',
+                    'last-modified': 'Mon, 28 Dec 2026 12:00:00 GMT',
+                  },
+                },
+              );
+            }
+            return new Response(null, { status: 304 });
+          }
+          if (parsed.pathname === '/A000105/new_file.txt') {
+            if (!fileExists) {
+              return new Response('<html>not found</html>', {
+                status: 404,
+                headers: { 'content-type': 'text/html' },
+              });
+            }
+            return new Response('added!\n', {
+              status: 200,
+              headers: { 'content-type': 'text/plain', 'content-length': '7' },
+            });
+          }
+          throw new Error(`unhandled ${call.url}`);
+        },
+      ]);
+
+      // Fetch record at t = Dec 27 (record.modified is Dec 28 12:00Z); cache file 404 at Dec 28 00:00Z.
+      h.clock.now = Date.parse('2026-12-27T00:00:00Z');
+      await h.service.getRecord('A000105', h.ctx);
+      h.clock.now = Date.parse('2026-12-28T00:00:00Z');
+      await expect(h.service.readFile(missingTarget, h.ctx)).resolves.toEqual({
+        status: 'not_found',
+      });
+      expect(h.fetchCalls).toHaveLength(2);
+
+      // Record expires after 24h; revalidation answers 304 with modified (Dec 28 12:00Z) > fetchedAt (Dec 28 00:00Z).
+      fileExists = true;
+      h.clock.now = Date.parse('2026-12-28T00:30:00Z');
+      await h.service.getRecord('A000105', h.ctx);
+      expect(h.fetchCalls).toHaveLength(3);
+      expect(h.fetchCalls[2]?.headers.get('if-modified-since')).toBe(
+        'Mon, 28 Dec 2026 12:00:00 GMT',
+      );
+
+      // The cached 404 (still within its 1h TTL) was expired and now fetches the new file without If-Modified-Since.
+      const read = okFile(await h.service.readFile(missingTarget, h.ctx));
+      expect(read.text).toBe('added!\n');
+      expect(h.fetchCalls).toHaveLength(4);
+      expect(h.fetchCalls[3]?.headers.has('if-modified-since')).toBe(false);
+    });
+  });
+
+  describe('byte slicing, LF snapping, UTF-8 boundaries, 0-byte, and pastEnd', () => {
+    it('snaps non-EOF slices to the last LF (preserving CRLF) and omits nextOffset at EOF', async () => {
+      const content = 'line1\r\nline2\nline3\n';
+      const bytes = new TextEncoder().encode(content);
+      const h = harness([
+        res(bytes, {
+          status: 200,
+          headers: { 'content-type': 'text/plain', 'content-length': String(bytes.byteLength) },
+        }),
+      ]);
+
+      const first = okFile(await h.service.readFile(PY_FILE, h.ctx, { offset: 0, limit: 10 }));
+      expect(first.text).toBe('line1\r\n');
+      expect(first.shownBytes).toBe(7);
+      expect(first.nextOffset).toBe(7);
+
+      const second = okFile(
+        await h.service.readFile(PY_FILE, h.ctx, { offset: first.nextOffset, limit: 10 }),
+      );
+      expect(second.text).toBe('line2\n');
+      expect(second.shownBytes).toBe(6);
+      expect(second.nextOffset).toBe(13);
+
+      const third = okFile(
+        await h.service.readFile(PY_FILE, h.ctx, { offset: second.nextOffset, limit: 10 }),
+      );
+      expect(third.text).toBe('line3\n');
+      expect(third.shownBytes).toBe(6);
+      expect(third).not.toHaveProperty('nextOffset');
+    });
+
+    it('backs off 1–3 bytes at 2-, 3-, and 4-byte UTF-8 boundaries when no LF fits, walking losslessly', async () => {
+      // 'a' (1) + 'é' (2) + '€' (3) + '😀' (4) + 'z' (1) = 11 bytes, no LF.
+      const text = 'aé€😀z';
+      const bytes = new TextEncoder().encode(text);
+      expect(bytes.byteLength).toBe(11);
+      const h = harness([
+        res(bytes, {
+          status: 200,
+          headers: { 'content-type': 'text/plain', 'content-length': String(bytes.byteLength) },
+        }),
+      ]);
+
+      // Cut mid 2-byte 'é' (limit=2 -> backs off 1 to 'a').
+      const cut2 = okFile(await h.service.readFile(PY_FILE, h.ctx, { offset: 0, limit: 2 }));
+      expect(cut2).toMatchObject({ text: 'a', shownBytes: 1, nextOffset: 1 });
+
+      // Cut mid 3-byte '€' (offset=1, limit=4 -> 'é' (2) + 2 bytes of '€' -> backs off 2 to 'é').
+      const cut3 = okFile(await h.service.readFile(PY_FILE, h.ctx, { offset: 1, limit: 4 }));
+      expect(cut3).toMatchObject({ text: 'é', shownBytes: 2, nextOffset: 3 });
+
+      // Cut mid 4-byte '😀' after 3 bytes (offset=3, limit=6 -> '€' (3) + 3 bytes of '😀' -> backs off 3 to '€').
+      const cut4 = okFile(await h.service.readFile(PY_FILE, h.ctx, { offset: 3, limit: 6 }));
+      expect(cut4).toMatchObject({ text: '€', shownBytes: 3, nextOffset: 6 });
+
+      // Remaining bytes reach EOF ('😀z').
+      const tail = okFile(await h.service.readFile(PY_FILE, h.ctx, { offset: 6, limit: 10 }));
+      expect(tail.text).toBe('😀z');
+      expect(tail.shownBytes).toBe(5);
+      expect(tail).not.toHaveProperty('nextOffset');
+      expect(cut2.text + cut3.text + cut4.text + tail.text).toBe(text);
+    });
+
+    it('enforces a >=1-byte progress floor when limit is smaller than a single multibyte character, and preserves caller mid-char offset verbatim', async () => {
+      const bytes = new TextEncoder().encode('😀a');
+      const h = harness([
+        res(bytes, {
+          status: 200,
+          headers: { 'content-type': 'text/plain', 'content-length': String(bytes.byteLength) },
+        }),
+      ]);
+
+      // limit=2 on a 4-byte character at offset=0 must still advance (nextOffset > 0).
+      const small = okFile(await h.service.readFile(PY_FILE, h.ctx, { offset: 0, limit: 2 }));
+      expect(small.shownBytes).toBeGreaterThanOrEqual(1);
+      expect(small.nextOffset).toBeGreaterThan(0);
+
+      // Caller starting mid-character (offset=1) gets offset=1 verbatim with non-fatal replacement.
+      const mid = okFile(await h.service.readFile(PY_FILE, h.ctx, { offset: 1, limit: 10 }));
+      expect(mid.offset).toBe(1);
+      expect(mid.shownBytes).toBe(4);
+      expect(mid.text).toContain('\uFFFD');
+      expect(mid.text.endsWith('a')).toBe(true);
+    });
+
+    it('handles 0-byte files and offset >= sizeInBytes cleanly', async () => {
+      const empty = harness([
+        res(new Uint8Array(0), {
+          status: 200,
+          headers: { 'content-type': 'text/plain', 'content-length': '0' },
+        }),
+      ]);
+      const atZero = okFile(await empty.service.readFile(PY_FILE, empty.ctx));
+      expect(atZero).toEqual({
+        status: 'ok',
+        url: PY_FILE.url,
+        aNumber: 'A000105',
+        contentType: 'text/plain',
+        sizeInBytes: 0,
+        offset: 0,
+        shownBytes: 0,
+        text: '',
+      });
+      expect(atZero).not.toHaveProperty('pastEnd');
+      expect(atZero).not.toHaveProperty('nextOffset');
+
+      const pastEmpty = okFile(await empty.service.readFile(PY_FILE, empty.ctx, { offset: 1 }));
+      expect(pastEmpty).toMatchObject({ offset: 1, shownBytes: 0, pastEnd: true, text: '' });
+      expect(pastEmpty).not.toHaveProperty('nextOffset');
+
+      const small = harness([
+        res('abc\n', {
+          status: 200,
+          headers: { 'content-type': 'text/plain', 'content-length': '4' },
+        }),
+      ]);
+      const atEnd = okFile(await small.service.readFile(PY_FILE, small.ctx, { offset: 4 }));
+      expect(atEnd).toMatchObject({ offset: 4, shownBytes: 0, pastEnd: true, text: '' });
+      expect(atEnd).not.toHaveProperty('nextOffset');
+
+      const beyond = okFile(await small.service.readFile(PY_FILE, small.ctx, { offset: 999 }));
+      expect(beyond).toMatchObject({ offset: 999, shownBytes: 0, pastEnd: true, text: '' });
+      expect(beyond).not.toHaveProperty('nextOffset');
+
+      // On a >1 MiB file, offset >= sizeInBytes returns pastEnd from part 0 without requesting later parts.
+      const largeBytes = new Uint8Array(MIB + 100).fill(0x61);
+      const large = harness([rangedLinkedFile({ bytes: largeBytes, etag: FILE_ETAG }).step]);
+      const pastLarge = okFile(
+        await large.service.readFile(LARGE_FILE, large.ctx, { offset: largeBytes.byteLength }),
+      );
+      expect(pastLarge).toMatchObject({
+        offset: largeBytes.byteLength,
+        shownBytes: 0,
+        pastEnd: true,
+        text: '',
+      });
+      expect(pastLarge).not.toHaveProperty('nextOffset');
+      expect(large.fetchCalls).toHaveLength(1);
+    });
+
+    it('exports DEFAULT_FILE_LIMIT_BYTES (20_000) and MAX_FILE_LIMIT_BYTES (500_000)', () => {
+      expect(DEFAULT_FILE_LIMIT_BYTES).toBe(20_000);
+      expect(MAX_FILE_LIMIT_BYTES).toBe(500_000);
+    });
+  });
+});
+
+describe('OeisService.readBFileForStaging', () => {
+  const STAGE_LAST_MODIFIED = 'Tue, 23 Sep 2026 20:08:09 GMT';
+  const STAGE_LAST_MODIFIED_ISO = '2026-09-23T20:08:09.000Z';
+  const SIGMA_PAGE0_LAST = 87_084;
+
+  const okStage = (read: BFileStageRead): Extract<BFileStageRead, { status: 'ok' }> => {
+    expect(read.status).toBe('ok');
+    if (read.status !== 'ok') throw new Error('expected ok staging read');
+    return read;
+  };
+
+  const sigma = (lastModified?: string) =>
+    rangedFile({
+      body: sigmaBFile(),
+      etag: SIGMA_ETAG,
+      ...(lastModified !== undefined && { lastModified }),
+    });
+
+  const lucas = () => rangedFile({ body: lucasBFile(), etag: LUCAS_ETAG });
+
+  const lucasPairs = () =>
+    lucasBFile()
+      .split('\n')
+      .map((line) => {
+        const [n, value] = line.split(' ');
+        return { n: Number(n), value: value ?? '' };
+      });
+
+  const reheadered =
+    (edit: (headers: Headers) => void, base = sigma().step): FetchStep =>
+    async (call) => {
+      const answer = await base(call);
+      const headers = new Headers(answer.headers);
+      edit(headers);
+      return new Response(answer.body, { status: answer.status, headers });
+    };
+
+  describe('missing and single-part b-files', () => {
+    it.each([
+      ['404', res('<html>Not found</html>', { status: 404 })],
+      ['synthesized b-file', res(synthesizedBFile('A000045', ['0', '1', '1']), { status: 200 })],
+    ])('returns { status: "missing" } for %s and caches the miss', async (_label, step) => {
+      const h = harness([step]);
+      await expect(h.service.readBFileForStaging('A000045', h.ctx)).resolves.toEqual({
+        status: 'missing',
+      });
+      await expect(h.service.readBFileForStaging('A000045', h.ctx)).resolves.toEqual({
+        status: 'missing',
+      });
+      expect(h.fetchCalls).toHaveLength(1);
+    });
+
+    it('reads a complete single-part b-file with metadata, shares the head cache, and revalidates via If-Modified-Since', async () => {
+      const h = harness([
+        res(fibonacciBFile, {
+          status: 200,
+          headers: {
+            'content-length': String(fibonacciBFile.length),
+            'last-modified': STAGE_LAST_MODIFIED,
+          },
+        }),
+        res(null, { status: 304, headers: { 'last-modified': STAGE_LAST_MODIFIED } }),
+      ]);
+
+      const read = okStage(await h.service.readBFileForStaging('A000045', h.ctx));
+      expect(read.stageComplete).toBe(true);
+      expect(read.cut).toBe(false);
+      expect(read.firstIndex).toBe(0);
+      expect(read.lastIndex).toBe(14);
+      expect(read.sizeInBytes).toBe(fibonacciBFile.length);
+      expect(read.bFileModified).toBe(STAGE_LAST_MODIFIED_ISO);
+      expect(read.terms).toHaveLength(15);
+      expect(read.terms[0]).toEqual({ n: 0, value: '0' });
+      expect(read.terms[14]).toEqual({ n: 14, value: '377' });
+      expect(read).not.toHaveProperty('stopReason');
+      expect(read).not.toHaveProperty('stagedThrough');
+
+      // Shared head cache serves getBFile at 0 extra requests.
+      const normal = await h.service.getBFile('A000045', h.ctx);
+      expect(normal.status).toBe('ok');
+      expect(h.fetchCalls).toHaveLength(1);
+
+      // After 7 days, revalidates with If-Modified-Since -> 304.
+      h.clock.now += 7 * DAY;
+      const revalidated = okStage(await h.service.readBFileForStaging('A000045', h.ctx));
+      expect(revalidated.stageComplete).toBe(true);
+      expect(revalidated.terms).toHaveLength(15);
+      expect(h.fetchCalls).toHaveLength(2);
+      expect(h.fetchCalls[1]?.headers.get('if-modified-since')).toBe(STAGE_LAST_MODIFIED);
+    });
+  });
+
+  describe('multi-part sequential staging and cache sharing', () => {
+    it('stages a 2-part b-file (A000203) completely with exact overlap deduplication and shares cached pages with getBFile', async () => {
+      const h = harness([sigma(STAGE_LAST_MODIFIED).step]);
+      const read = okStage(await h.service.readBFileForStaging('A000203', h.ctx));
+
+      expect(read.stageComplete).toBe(true);
+      expect(read.cut).toBe(false);
+      expect(read.firstIndex).toBe(1);
+      expect(read.lastIndex).toBe(100_000);
+      expect(read.sizeInBytes).toBe(1_214_182);
+      expect(read.bFileModified).toBe(STAGE_LAST_MODIFIED_ISO);
+      expect(read.terms).toHaveLength(100_000);
+      expect(read).not.toHaveProperty('stopReason');
+      expect(read).not.toHaveProperty('stagedThrough');
+      expect(read).not.toHaveProperty('malformedLines');
+      expect(read).not.toHaveProperty('skippedLine');
+
+      // Verify exact sequence continuity across the 1 MiB page join (n = 87083..87087) and endpoints.
+      for (const n of [1, 2, 87_083, 87_084, 87_085, 87_086, 87_087, 99_999, 100_000]) {
+        expect(read.terms[n - 1]).toEqual({ n, value: sigmaOf(n) });
+      }
+      // Every index 1..100000 appears once in order.
+      for (let i = 0; i < read.terms.length; i++) {
+        if (read.terms[i]?.n !== i + 1) {
+          throw new Error(`index mismatch at ${i}: got ${read.terms[i]?.n}`);
+        }
+      }
+
+      expect(h.fetchCalls.map((c) => c.headers.get('range'))).toEqual([
+        'bytes=0-1048575',
+        'bytes=1044480-1214181',
+      ]);
+      expect(h.fetchCalls.map((c) => c.headers.get('if-range'))).toEqual([null, SIGMA_ETAG]);
+
+      // Repeat staging and getBFile seek into page 1 both reuse cached parts at 0 requests.
+      const repeat = okStage(await h.service.readBFileForStaging('A000203', h.ctx));
+      expect(repeat.stageComplete).toBe(true);
+      expect(repeat.terms).toHaveLength(100_000);
+      const sought = await h.service.getBFile('A000203', h.ctx, { fromIndex: 99_990 });
+      expect(sought.status).toBe('ok');
+      expect(h.fetchCalls).toHaveLength(2);
+    });
+
+    it('stages a 3-part b-file (A000032, no trailing newline) completely and reuses parts pre-cached by getBFile', async () => {
+      const expected = lucasPairs();
+      const h = harness([lucas().step]);
+
+      // Pre-populate page 0 and page 2 via getBFile first.
+      const sought = await h.service.getBFile('A000032', h.ctx, { fromIndex: 4_700 });
+      expect(sought.status).toBe('ok');
+      const callsBefore = h.fetchCalls.length;
+      expect(callsBefore).toBeLessThanOrEqual(3);
+
+      // readBFileForStaging only fetches whichever pages are not yet cached.
+      const read = okStage(await h.service.readBFileForStaging('A000032', h.ctx));
+      expect(read.stageComplete).toBe(true);
+      expect(read.cut).toBe(false);
+      expect(read.firstIndex).toBe(0);
+      expect(read.lastIndex).toBe(4_775);
+      expect(read.terms).toEqual(expected);
+      // Total requests across both calls never exceeds the 3 distinct pages.
+      expect(h.fetchCalls).toHaveLength(3);
+    });
+
+    it('stages a 2-part b-file whose final page holds only comments as complete', async () => {
+      const fixture = trailingCommentsBFile();
+      const h = harness([rangedFile({ body: fixture.body, etag: '"comments-v1"' }).step]);
+      const read = okStage(await h.service.readBFileForStaging('A000999', h.ctx));
+      expect(read.stageComplete).toBe(true);
+      expect(read.cut).toBe(false);
+      expect(read.firstIndex).toBe(0);
+      expect(read.lastIndex).toBe(fixture.lastN);
+      expect(read.terms).toHaveLength(fixture.lastN + 1);
+      expect(h.fetchCalls).toHaveLength(2);
+    });
+
+    it('counts malformed lines in the overlap once and preserves skippedLine on >4 KiB boundary lines', async () => {
+      // 37400 falls inside the 4 KiB overlap between page 0 and page 1;
+      // 37449 is cut across the 1 MiB boundary; 39000 sits past the overlap in page 1.
+      const junk = [37_400, 37_449, 39_000];
+      const h = harness([rangedFile({ body: fixedWidthBFile(junk), etag: '"fw-v1"' }).step]);
+      const read = okStage(await h.service.readBFileForStaging('A000901', h.ctx));
+      expect(read.stageComplete).toBe(true);
+      expect(read.cut).toBe(false);
+      expect(read.malformedLines).toBe(3);
+      expect(read.terms).toHaveLength(40_000 - 3);
+      expect(read.terms.some((t) => junk.includes(t.n))).toBe(false);
+      expect(read).not.toHaveProperty('skippedLine');
+
+      const longFixture = longLineBFile();
+      const hLong = harness([rangedFile({ body: longFixture.body, etag: '"long-v1"' }).step]);
+      const longRead = okStage(await hLong.service.readBFileForStaging('A000902', hLong.ctx));
+      expect(longRead.stageComplete).toBe(true);
+      expect(longRead.cut).toBe(false);
+      expect(longRead.skippedLine).toBe(true);
+      expect(longRead.terms.some((t) => t.n === longFixture.longN)).toBe(false);
+      expect(longRead.terms.some((t) => t.n === longFixture.longN - 1)).toBe(true);
+      expect(longRead.terms.some((t) => t.n === longFixture.longN + 1)).toBe(true);
+    });
+  });
+
+  describe('partial stops and consistent prefix preservation', () => {
+    it.each([
+      ['no ETag', reheadered((headers) => headers.delete('etag'))],
+      ['weak ETag', reheadered((headers) => headers.set('etag', `W/${SIGMA_ETAG}`))],
+      [
+        '200 without Accept-Ranges',
+        res(sigmaBFile(), {
+          status: 200,
+          headers: { etag: SIGMA_ETAG, 'content-length': String(sigmaBFile().length) },
+        }),
+      ],
+    ])('stops with first_mib_only when upstream serves %s', async (_label, step) => {
+      const h = harness([step]);
+      const read = okStage(await h.service.readBFileForStaging('A000203', h.ctx));
+      expect(read.stageComplete).toBe(false);
+      if (read.stageComplete) throw new Error('expected partial stage');
+      expect(read.stopReason).toBe('first_mib_only');
+      expect(read.cut).toBe(true);
+      expect(read.firstIndex).toBe(1);
+      expect(read.lastIndex).toBe(SIGMA_PAGE0_LAST);
+      expect(read.stagedThrough).toBe(SIGMA_PAGE0_LAST);
+      expect(read.sizeInBytes).toBe(1_214_182);
+      expect(read.terms).toHaveLength(SIGMA_PAGE0_LAST);
+      expect(h.fetchCalls).toHaveLength(1);
+    });
+
+    it('stops with etag_changed on a 200 mid-walk without mixing versions, and updates the head cache for the next call', async () => {
+      const LUCAS_V2_ETAG = '"lucas-v2"';
+      const lucasV2 = lucasBFile().replace(/^(\d+) (\d+)$/gm, '$1 $20');
+      const file = lucas();
+      let requestNum = 0;
+      const h = harness([
+        (call) => {
+          requestNum++;
+          if (requestNum === 3) {
+            file.state.version = { body: lucasV2, etag: LUCAS_V2_ETAG };
+          }
+          return file.step(call);
+        },
+      ]);
+
+      const partial = okStage(await h.service.readBFileForStaging('A000032', h.ctx));
+      expect(partial.stageComplete).toBe(false);
+      if (partial.stageComplete) throw new Error('expected partial stage');
+      expect(partial.stopReason).toBe('etag_changed');
+      expect(partial.cut).toBe(true);
+      expect(partial.stagedThrough).toBe(partial.lastIndex);
+      expect(partial.terms.length).toBeGreaterThan(3_000);
+      expect(partial.terms.length).toBeLessThan(4_776);
+
+      // Every staged term belongs strictly to v1 (never mixed with v2's trailing "0").
+      const v1Pairs = lucasPairs();
+      expect(partial.terms).toEqual(v1Pairs.slice(0, partial.terms.length));
+
+      // The 200 already replaced the cached head with v2; the next call reads v2 completely without re-fetching page 0.
+      const callsAfterPartial = h.fetchCalls.length;
+      const next = okStage(await h.service.readBFileForStaging('A000032', h.ctx));
+      expect(next.stageComplete).toBe(true);
+      expect(next.terms).toHaveLength(4_776);
+      expect(next.terms[0]).toEqual({ n: 0, value: '20' });
+      expect(next.terms[4_775]?.value.endsWith('0')).toBe(true);
+      expect(h.fetchCalls.slice(callsAfterPartial).map((c) => c.headers.get('if-range'))).toEqual([
+        LUCAS_V2_ETAG,
+        LUCAS_V2_ETAG,
+      ]);
+    });
+
+    it('stops with etag_changed on a 206 with mismatched ETag and evicts the stale head', async () => {
+      const h = harness([
+        sigma().step,
+        reheadered((headers) => headers.set('etag', '"sigma-v2"')),
+        sigma().step,
+      ]);
+
+      const partial = okStage(await h.service.readBFileForStaging('A000203', h.ctx));
+      expect(partial.stageComplete).toBe(false);
+      if (partial.stageComplete) throw new Error('expected partial stage');
+      expect(partial.stopReason).toBe('etag_changed');
+      expect(partial.cut).toBe(true);
+      expect(partial.stagedThrough).toBe(SIGMA_PAGE0_LAST);
+      expect(partial.terms).toHaveLength(SIGMA_PAGE0_LAST);
+      expect(h.fetchCalls).toHaveLength(2);
+
+      // Stale head was evicted, so the next call starts fresh from page 0 and completes.
+      const full = okStage(await h.service.readBFileForStaging('A000203', h.ctx));
+      expect(full.stageComplete).toBe(true);
+      expect(full.terms).toHaveLength(100_000);
+      expect(h.fetchCalls.slice(2).map((c) => c.headers.get('range'))).toEqual([
+        'bytes=0-1048575',
+        'bytes=1044480-1214181',
+      ]);
+    });
+
+    it('stops with pacer_shed when the pacer sheds a later part and reuses cached parts on repeat', async () => {
+      vi.useFakeTimers();
+      const pacer = createPacer({
+        name: 'oeis-stage-test',
+        minStartGapMs: 10_000,
+        maxConcurrent: 1,
+      });
+      try {
+        const { calls, fetch } = scriptedFetch(sigma().step);
+        const service = new OeisService({ fetch, pacer, queueMaxWaitMs: 1_000 });
+
+        const partial = okStage(await service.readBFileForStaging('A000203', createMockContext()));
+        expect(partial.stageComplete).toBe(false);
+        if (partial.stageComplete) throw new Error('expected partial stage');
+        expect(partial.stopReason).toBe('pacer_shed');
+        expect(partial.cut).toBe(true);
+        expect(partial.stagedThrough).toBe(SIGMA_PAGE0_LAST);
+        expect(partial.terms).toHaveLength(SIGMA_PAGE0_LAST);
+        expect(calls).toHaveLength(1);
+
+        // Once the 10 s pacer gap clears, repeat staging reuses cached part 0 and fetches only part 1.
+        await vi.advanceTimersByTimeAsync(10_000);
+        const full = okStage(await service.readBFileForStaging('A000203', createMockContext()));
+        expect(full.stageComplete).toBe(true);
+        expect(full.terms).toHaveLength(100_000);
+        expect(calls).toHaveLength(2);
+      } finally {
+        pacer.dispose();
+        vi.useRealTimers();
+      }
+    });
+
+    it('stops with deadline when remaining budget is <= 1 ms before a later part without dispatching it', async () => {
+      vi.useFakeTimers();
+      try {
+        const file = sigma();
+        const h = harness([
+          async (call) => {
+            await vi.advanceTimersByTimeAsync(999);
+            return file.step(call);
+          },
+          file.step,
+        ]);
+
+        const partial = okStage(
+          await h.service.readBFileForStaging('A000203', h.ctx, { deadlineMs: 1_000 }),
+        );
+        expect(partial.stageComplete).toBe(false);
+        if (partial.stageComplete) throw new Error('expected partial stage');
+        expect(partial.stopReason).toBe('deadline');
+        expect(partial.cut).toBe(true);
+        expect(partial.stagedThrough).toBe(SIGMA_PAGE0_LAST);
+        expect(partial.terms).toHaveLength(SIGMA_PAGE0_LAST);
+        // Remaining budget was 1 ms, so part 1 was never dispatched.
+        expect(h.fetchCalls).toHaveLength(1);
+
+        // Repeat call with a fresh deadline reuses cached part 0 and fetches only part 1.
+        const full = okStage(
+          await h.service.readBFileForStaging('A000203', h.ctx, { deadlineMs: 50_000 }),
+        );
+        expect(full.stageComplete).toBe(true);
+        expect(full.terms).toHaveLength(100_000);
+        expect(h.fetchCalls).toHaveLength(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('stops with deadline when a later part times out past the call deadline', async () => {
+      vi.useFakeTimers();
+      try {
+        const file = sigma();
+        const h = harness([file.step, (call) => hang(call.init.signal)]);
+        const partial = okStage(
+          await withBackoff(h.service.readBFileForStaging('A000203', h.ctx, { deadlineMs: 5_000 })),
+        );
+        expect(partial.stageComplete).toBe(false);
+        if (partial.stageComplete) throw new Error('expected partial stage');
+        expect(partial.stopReason).toBe('deadline');
+        expect(partial.cut).toBe(true);
+        expect(partial.stagedThrough).toBe(SIGMA_PAGE0_LAST);
+        expect(partial.terms).toHaveLength(SIGMA_PAGE0_LAST);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each([
+      [
+        '429 upstream_rate_limited',
+        res('slow down', { status: 429, headers: { 'retry-after': '120' } }),
+      ],
+      ['403 edge refusal', res('blocked', { status: 403 })],
+      [
+        '206 wrong Content-Range',
+        reheadered((headers) => headers.set('content-range', 'bytes 1040384-1210085/1214182')),
+      ],
+    ])('stops with upstream_error when a later part fails with %s', async (_label, part1Step) => {
+      const h = harness([sigma().step, part1Step]);
+      const partial = okStage(await h.service.readBFileForStaging('A000203', h.ctx));
+      expect(partial.stageComplete).toBe(false);
+      if (partial.stageComplete) throw new Error('expected partial stage');
+      expect(partial.stopReason).toBe('upstream_error');
+      expect(partial.cut).toBe(true);
+      expect(partial.stagedThrough).toBe(SIGMA_PAGE0_LAST);
+      expect(partial.terms).toHaveLength(SIGMA_PAGE0_LAST);
+      expect(h.fetchCalls).toHaveLength(2);
+    });
+  });
+
+  describe('part 0 failures and caller cancellation propagate', () => {
+    it('propagates part 0 failures instead of returning an empty partial stage', async () => {
+      const h = harness([res('slow down', { status: 429, headers: { 'retry-after': '120' } })]);
+      const error = await caught(h.service.readBFileForStaging('A000203', h.ctx));
+      expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
+      expect(error.data).toMatchObject({ reason: 'upstream_rate_limited', retryAfter: 120 });
+    });
+
+    it('rethrows caller abort before the call and during a later part without returning a partial stage', async () => {
+      const preAborted = new AbortController();
+      const preReason = new Error('aborted upfront');
+      preAborted.abort(preReason);
+      const hPre = harness([sigma().step]);
+      await expect(
+        hPre.service.readBFileForStaging(
+          'A000203',
+          createMockContext({ signal: preAborted.signal }),
+        ),
+      ).rejects.toBe(preReason);
+      expect(hPre.fetchCalls).toHaveLength(0);
+
+      const file = sigma();
+      const part1Started = Promise.withResolvers<void>();
+      const hMid = harness([
+        file.step,
+        (call) => {
+          part1Started.resolve();
+          return hang(call.init.signal);
+        },
+      ]);
+      const controller = new AbortController();
+      const pending = hMid.service
+        .readBFileForStaging('A000203', createMockContext({ signal: controller.signal }))
+        .then(
+          () => ({ error: undefined }),
+          (error: unknown) => ({ error }),
+        );
+      await part1Started.promise;
+      const midReason = new Error('caller cancelled mid-stage');
+      controller.abort(midReason);
+      const { error } = await pending;
+      expect(error).toBe(midReason);
+      expect(error).not.toBeInstanceOf(McpError);
+    });
+
+    it('rethrows RequestCancelled when the pacer is disposed mid-walk', async () => {
+      const pacer = createPacer({
+        name: 'oeis-dispose-test',
+        minStartGapMs: 10_000,
+        maxConcurrent: 1,
+      });
+      const realRun = pacer.run.bind(pacer);
+      let calls = 0;
+      const wrappedPacer: Pacer = {
+        get cooldown() {
+          return pacer.cooldown;
+        },
+        dispose: () => pacer.dispose(),
+        run: (task, options) => {
+          calls++;
+          const promise = realRun(task, options);
+          if (calls === 2) pacer.dispose();
+          return promise;
+        },
+        [Symbol.dispose]: () => pacer.dispose(),
+      };
+      const { fetch } = scriptedFetch(sigma().step);
+      const service = new OeisService({ fetch, pacer: wrappedPacer, queueMaxWaitMs: 30_000 });
+      const error = await caught(service.readBFileForStaging('A000203', createMockContext()));
+      expect(error.code).toBe(JsonRpcErrorCode.RequestCancelled);
+    });
   });
 });

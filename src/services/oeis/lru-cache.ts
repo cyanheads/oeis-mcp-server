@@ -26,7 +26,7 @@ export interface CacheEntry<V> {
  * stays readable until evicted, so a caller can revalidate it (e.g. `If-Modified-Since`).
  */
 export class LruCache<V> {
-  private readonly entries = new Map<string, CacheEntry<V>>();
+  private readonly map = new Map<string, CacheEntry<V>>();
   private readonly maxBytes: number;
   private totalBytes = 0;
 
@@ -36,36 +36,41 @@ export class LruCache<V> {
 
   /** Returns the entry (fresh or stale) and marks it most recently used. */
   get(key: string): CacheEntry<V> | undefined {
-    const entry = this.entries.get(key);
+    const entry = this.map.get(key);
     if (entry) {
-      this.entries.delete(key);
-      this.entries.set(key, entry);
+      this.map.delete(key);
+      this.map.set(key, entry);
     }
     return entry;
   }
 
   /** Returns the entry (fresh or stale) without marking it used. */
   peek(key: string): CacheEntry<V> | undefined {
-    return this.entries.get(key);
+    return this.map.get(key);
+  }
+
+  /** Iterates cached `[key, entry]` pairs in LRU order without changing recency. */
+  entries(): IterableIterator<[string, CacheEntry<V>]> {
+    return this.map.entries();
   }
 
   /** Stores a value, evicting least-recently-used entries until the budget holds. */
   set(key: string, value: V, bytes: number, expiresAt: number): void {
     this.delete(key);
     if (bytes > this.maxBytes) return;
-    this.entries.set(key, { value, bytes, expiresAt });
+    this.map.set(key, { value, bytes, expiresAt });
     this.totalBytes += bytes;
-    for (const [oldKey, oldEntry] of this.entries) {
+    for (const [oldKey, oldEntry] of this.map) {
       if (this.totalBytes <= this.maxBytes) break;
-      this.entries.delete(oldKey);
+      this.map.delete(oldKey);
       this.totalBytes -= oldEntry.bytes;
     }
   }
 
   delete(key: string): void {
-    const entry = this.entries.get(key);
+    const entry = this.map.get(key);
     if (!entry) return;
-    this.entries.delete(key);
+    this.map.delete(key);
     this.totalBytes -= entry.bytes;
   }
 }

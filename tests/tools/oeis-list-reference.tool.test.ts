@@ -38,7 +38,6 @@ describe('oeis_list_reference', () => {
     it.each([
       ['an unknown topic', { topic: 'sort_orders' }],
       ['a blank topic (required, never read as unset)', { topic: '' }],
-      ['a differently cased topic', { topic: 'Keywords' }],
       ['no topic', {}],
       ['a non-string topic', { topic: 7 }],
     ])('rejects %s as invalid arguments', async (_label, input) => {
@@ -47,6 +46,12 @@ describe('oeis_list_reference', () => {
       expect(result.structuredContent).toMatchObject({
         error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
       });
+    });
+
+    it('repairs a differently cased topic to the canonical option through the contract', async () => {
+      const result = await runToolContract(oeisListReference, { topic: 'Keywords' } as never);
+      expect(result.isError).toBeUndefined();
+      expect((result.structuredContent as unknown as Table).topic).toBe('keywords');
     });
 
     it('parses each declared topic unchanged', () => {
@@ -101,11 +106,16 @@ describe('oeis_list_reference', () => {
     });
 
     it('decodes the search prefixes the identify tool builds (seq:, signed:) and the paging window', async () => {
-      const { table } = await lookup('search_syntax');
+      const { table, text } = await lookup('search_syntax');
       const names = table.entries.map((entry) => entry.name);
-      expect(names).toEqual(expect.arrayContaining(['seq:', 'signed:', 'id:', 'paging']));
+      expect(names).toEqual(
+        expect.arrayContaining(['seq:', 'signed:', 'id:', 'paging', '-prefix:']),
+      );
       const paging = table.entries.find((entry) => entry.name === 'paging');
       expect(paging?.description).toContain('110');
+      const exclude = table.entries.find((entry) => entry.name === '-prefix:');
+      expect(exclude?.description).toContain('positive');
+      expect(text).toContain(exclude?.description ?? '');
     });
 
     it('explains normalized phrase matching and how to verify a formula', async () => {
@@ -129,6 +139,15 @@ describe('oeis_list_reference', () => {
       expect(names).toEqual(
         expect.arrayContaining(['A-number', 'M-number', 'N-number', 'offset', 'b-file']),
       );
+    });
+
+    it('describes the data line as usually under 270 characters on both surfaces', async () => {
+      const { table, text } = await lookup('identifiers');
+      const expected =
+        'The first terms an entry displays, usually under 270 characters. oeis_identify_sequence and an oeis_search_sequences run of terms (bare numbers, seq:, or signed:) match only these, never the b-file.';
+      const dataLine = table.entries.find((entry) => entry.name === 'data line');
+      expect(dataLine?.description).toBe(expected);
+      expect(render(text).text).toContain(expected);
     });
   });
 

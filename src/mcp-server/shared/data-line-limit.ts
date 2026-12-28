@@ -5,7 +5,7 @@
  * @module mcp-server/shared/data-line-limit
  */
 
-/** About the longest data line OEIS stores, comma-joined with signs (measured maximum 269). */
+/** Typical upper bound for an OEIS data line, comma-joined with signs (usually under 270 characters; rare entries run up to 791). */
 const DATA_LINE_CHARS = 270;
 /** The smallest 10-digit magnitude; a run whose nonzero terms all reach it often lies past the data line. */
 const LARGE_TERM = 1_000_000_000n;
@@ -13,7 +13,7 @@ const LARGE_TERM = 1_000_000_000n;
 const SLOW_TERM = 1_000n;
 
 /** The zero-hit sentence naming the data-line limit, added when {@link likelyPastDataLine} holds. */
-export const DATA_LINE_SENTENCE = `OEIS matches only the first terms of each entry (its data line, at most about ${DATA_LINE_CHARS} characters), so a long run or one from far into a sequence is not found; give about 6 of the earliest terms you have.`;
+export const DATA_LINE_SENTENCE = `OEIS matches only the first terms of each entry (its data line, usually under ${DATA_LINE_CHARS} characters), so a long run or one from far into a sequence is not found; give about 6 of the earliest terms you have.`;
 
 /**
  * Whether a run of terms (integers, or `_` for an unknown term) likely lies past every data line:

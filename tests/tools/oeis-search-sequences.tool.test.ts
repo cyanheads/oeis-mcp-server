@@ -8,6 +8,7 @@
  * @module tests/tools/oeis-search-sequences.tool.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { createPacer } from '@cyanheads/mcp-ts-core/utils';
@@ -15,12 +16,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   oeisSearchSequences,
   readEcho,
+  unknownPrefixes,
 } from '@/mcp-server/tools/definitions/oeis-search-sequences.tool.js';
 import { OeisService } from '@/services/oeis/oeis-service.js';
 import { cpuMs } from '../fixtures/cpu-time.js';
 import {
   capturedBFileSearchRecords,
   capturedEcho,
+  capturedQueryParseErrors,
   capturedSearchRecords,
   clampedSearchPage,
   type EchoCaptureQuery,
@@ -121,6 +124,48 @@ describe('oeis_search_sequences', () => {
         oeisSearchSequences.input.safeParse({ query: `  ${'a'.repeat(1000)}  ` }).success,
       ).toBe(true);
       expect(oeisSearchSequences.input.safeParse({ query: 'a'.repeat(1001) }).success).toBe(false);
+    });
+
+    it('emits identical query JSON Schema in both default and input modes', () => {
+      const asInput = z.toJSONSchema(oeisSearchSequences.input, { io: 'input' }).properties?.query;
+      const asDefault = z.toJSONSchema(oeisSearchSequences.input).properties?.query;
+      expect(asInput).toMatchObject({ type: 'string', minLength: 1, maxLength: 1000 });
+      expect(asDefault).toEqual(asInput);
+    });
+
+    it.each([
+      ['straight double quotes', '"golden ratio" keyword:core'],
+      ['single curly quotes', '‘Catalan’ Sloane’s'],
+      ['accents', 'Möbius Recamán'],
+      ['en and em dashes', '2–3 a—b'],
+      ['Unicode minus U+2212', '−1 −2'],
+    ])('preserves %s unchanged in query', (_label, query) => {
+      expect(oeisSearchSequences.input.parse({ query }).query).toBe(query);
+    });
+
+    it.each([
+      [
+        'left/right curly double quotes',
+        '“golden ratio” keyword:core',
+        '"golden ratio" keyword:core',
+      ],
+      ['low-9 and high-reversed-9 double quotes', '„golden ratio‟', '"golden ratio"'],
+      ['all four curly double quote marks', '“a” „b‟', '"a" "b"'],
+      ['a prefixed curly-quoted phrase', 'name:“golden ratio”', 'name:"golden ratio"'],
+      ['mixed straight and curly quotes (inch mark)', '"27” monitor"', '"27" monitor"'],
+      ['nested straight inside curly quotes', '“a "b" c”', '"a "b" c"'],
+    ])('normalizes %s to straight double quotes', (_label, raw, expected) => {
+      expect(oeisSearchSequences.input.parse({ query: raw }).query).toBe(expected);
+    });
+
+    it('enforces the 1000-character cap after trim on curly-quoted queries', () => {
+      const exact = `“${'a'.repeat(998)}”`;
+      expect(oeisSearchSequences.input.parse({ query: `  ${exact}  ` }).query).toBe(
+        `"${'a'.repeat(998)}"`,
+      );
+      expect(oeisSearchSequences.input.safeParse({ query: `“${'a'.repeat(999)}”` }).success).toBe(
+        false,
+      );
     });
 
     it.each(['relevance', 'number', 'created', 'modified'])('accepts sort %s', (sort) => {
@@ -238,6 +283,36 @@ describe('oeis_search_sequences', () => {
       const second = await runToolContract(oeisSearchSequences, { query: 'catalan' });
       expect(second.isError).toBeUndefined();
       expect(rows(second)).toHaveLength(2);
+      expect(calls).toHaveLength(1);
+    });
+
+    it('sends straight quotes upstream for curly-quoted queries and shares cache with straight quotes', async () => {
+      const goldenPage = searchPageText({
+        query: '"golden ratio" keyword:core',
+        status: 'Showing 1-2 of 14',
+        records: syntheticSearchRecords(2),
+      });
+      const { service, calls } = serviceOver(page(goldenPage));
+      holder.service = service;
+
+      const curly = await runToolContract(oeisSearchSequences, {
+        query: '“golden ratio” keyword:core',
+      });
+      expect(curly.isError).toBeUndefined();
+      expect(queryOf(calls[0]).get('q')).toBe('"golden ratio" keyword:core');
+      expect(structured(curly)).toMatchObject({
+        effectiveQuery: '"golden ratio" keyword:core',
+        totalCount: 14,
+      });
+
+      const straight = await runToolContract(oeisSearchSequences, {
+        query: '"golden ratio" keyword:core',
+      });
+      expect(straight.isError).toBeUndefined();
+      expect(structured(straight)).toMatchObject({
+        effectiveQuery: '"golden ratio" keyword:core',
+        totalCount: 14,
+      });
       expect(calls).toHaveLength(1);
     });
   });
@@ -517,8 +592,29 @@ describe('oeis_search_sequences', () => {
       expect(await noticeFor({ query })).toBe(LOOSEN);
     });
 
-    it('skips a prefix-looking token inside a quoted phrase', async () => {
+    it('skips a prefix-looking token inside a quoted phrase (closed or unclosed, straight or curly)', async () => {
       expect(await noticeFor({ query: '"foo:bar baz" fibonacci' })).toBe(LOOSEN);
+      expect(await noticeFor({ query: '“foo:bar”' })).toBe(LOOSEN);
+      expect(await noticeFor({ query: '"foo bar:baz' })).toBe(LOOSEN);
+      expect(await noticeFor({ query: '“foo:bar baz' })).toBe(LOOSEN);
+      expect(await noticeFor({ query: 'foo:a "bar:b' })).toBe(
+        `"foo:" is not an OEIS prefix, so OEIS searched it as plain words. ${SYNTAX}`,
+      );
+      expect(await noticeFor({ query: '"27” foo:bar"' })).toBe(
+        `"foo:" is not an OEIS prefix, so OEIS searched it as plain words. ${SYNTAX}`,
+      );
+    });
+
+    it('still emits the split notice when #n sits inside a curly-quoted phrase', async () => {
+      const body = searchPageText({
+        query: '"foo 1729 bar" 1729 4104',
+        status: 'Showing 1-1 of 1',
+        records: [moebiusSearchRecord],
+      });
+      const { result } = await search({ query: '“foo #1729 bar” 1729 4104' }, page(body));
+      expect(result.isError).toBeUndefined();
+      expect(structured(result).notice).toBe(splitNotice());
+      expect(textOf(result)).toContain(`> ${splitNotice()}`);
     });
 
     it('does not read a word with digits before the colon as a prefix', async () => {
@@ -614,7 +710,7 @@ describe('oeis_search_sequences', () => {
 
     describe('data-line limit on a query OEIS reads as one run', () => {
       const DATA_LINE =
-        'OEIS matches only the first terms of each entry (its data line, at most about 270 characters), so a long run or one from far into a sequence is not found; give about 6 of the earliest terms you have.';
+        'OEIS matches only the first terms of each entry (its data line, usually under 270 characters), so a long run or one from far into a sequence is not found; give about 6 of the earliest terms you have.';
       const PAST_DATA_LINE = `${DATA_LINE} ${NUMBERS}`;
       const F60_64 = '1548008755920 2504730781961 4052739537881 6557470319842 10610209857723';
       /** `count` consecutive four-digit terms from 1000, joined by `separator`. */
@@ -673,7 +769,7 @@ describe('oeis_search_sequences', () => {
           '-6227020801, 87178291200, -1307674368000, 20922789888000',
         ],
         ['a leading 0, which the digit test skips', `0 ${F60_64}`],
-        ['60 four-digit terms, longer than any data line', fourDigit(60, ' ')],
+        ['60 four-digit terms, past the 270-character threshold', fourDigit(60, ' ')],
       ])('names the data line for a run written with %s', async (_case, query) => {
         await zeroHitNotice({ query }, PAST_DATA_LINE);
       });
@@ -1009,6 +1105,102 @@ describe('oeis_search_sequences', () => {
       expect(calls).toHaveLength(1);
     });
 
+    it.each([
+      [
+        'only negative terms',
+        '-keyword:dead',
+        capturedQueryParseErrors.onlyNegativeTerms,
+        { queryIssue: 'only_negative_terms' },
+        'only negative terms',
+      ],
+      [
+        'empty known prefix',
+        'keyword:',
+        capturedQueryParseErrors.emptyPrefixKeyword,
+        { queryIssue: 'empty_prefix', prefix: 'keyword' },
+        '"keyword:"',
+      ],
+      [
+        'invalid sequence search',
+        'seq:_,_',
+        capturedQueryParseErrors.invalidSequenceSearch,
+        { queryIssue: 'invalid_sequence_search' },
+        'invalid sequence',
+      ],
+    ])(
+      'surfaces a %s upstream parse error as non-retryable query_rejected in 1 attempt on both surfaces',
+      async (_label, query, body, expectedData, messageFragment) => {
+        const { calls, result } = await search({ query }, page(body));
+        expect(result.isError).toBe(true);
+        expect(calls).toHaveLength(1);
+        expect(errorOf(result)).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          message: expect.stringContaining(messageFragment),
+          data: {
+            reason: 'query_rejected',
+            retryable: false,
+            ...expectedData,
+            recovery: { hint: expect.stringContaining('oeis_search_sequences') },
+          },
+        });
+        const text = textOf(result);
+        expect(text).toContain(messageFragment);
+        expect(text).toContain('Recovery:');
+        expect(text).toContain('oeis_list_reference');
+        expect(text).toContain('reason query_rejected');
+        expect(text).toContain('not retryable');
+        const rendered = render(text).text;
+        expect(rendered).toContain(errorOf(result).message);
+        expect(rendered).toContain((errorOf(result).data.recovery as { hint: string }).hint);
+      },
+    );
+
+    it('keeps valid -1,-2,-3,-4 and unknown: queries succeeding normally', async () => {
+      const negRun = await search(
+        { query: '-1,-2,-3,-4' },
+        page(
+          searchPageText({
+            query: 'seq:-1,-2,-3,-4',
+            status: 'Showing 1-1 of 13921',
+            records: [moebiusSearchRecord],
+          }),
+        ),
+      );
+      expect(negRun.result.isError).toBeUndefined();
+      expect(structured(negRun.result)).toMatchObject({
+        effectiveQuery: 'seq:-1,-2,-3,-4',
+        totalCount: 13921,
+      });
+
+      const unknownWord = await search(
+        { query: 'unknown:' },
+        page(
+          searchPageText({
+            query: 'unknown',
+            status: 'Showing 1-1 of 856',
+            records: [moebiusSearchRecord],
+          }),
+        ),
+      );
+      expect(unknownWord.result.isError).toBeUndefined();
+      expect(structured(unknownWord.result)).toMatchObject({
+        effectiveQuery: 'unknown',
+        totalCount: 856,
+      });
+    });
+
+    it('does not cache query_rejected errors across repeated calls', async () => {
+      const { calls, service } = serviceOver(page(capturedQueryParseErrors.onlyNegativeTerms));
+      holder.service = service;
+      const first = await runToolContract(oeisSearchSequences, { query: '-keyword:dead' });
+      const second = await runToolContract(oeisSearchSequences, { query: '-keyword:dead' });
+      expect(first.isError).toBe(true);
+      expect(second.isError).toBe(true);
+      expect(errorOf(first).data).toMatchObject({ reason: 'query_rejected' });
+      expect(errorOf(second).data).toMatchObject({ reason: 'query_rejected' });
+      expect(calls).toHaveLength(2);
+    });
+
     it('surfaces an edge 403 as upstream_refused, never Forbidden, without retrying', async () => {
       const { calls, result } = await search(
         { query: 'a' },
@@ -1028,7 +1220,7 @@ describe('oeis_search_sequences', () => {
       );
       expect(errorOf(result)).toMatchObject({
         code: JsonRpcErrorCode.RateLimited,
-        data: { retryAfter: '120' },
+        data: { retryAfter: 120 },
       });
       expect(calls).toHaveLength(1);
     });
@@ -1151,8 +1343,15 @@ describe('oeis_search_sequences', () => {
       }
     });
 
-    it('declares pacer_shed and upstream_rate_limited, as retryable RateLimited service errors', () => {
+    it('declares query_rejected, pacer_shed, and upstream_rate_limited as service errors', () => {
       expect(oeisSearchSequences.errors).toEqual([
+        expect.objectContaining({
+          reason: 'query_rejected',
+          code: JsonRpcErrorCode.ValidationError,
+          retryable: false,
+          thrownBy: 'service',
+          recovery: expect.stringContaining('oeis_search_sequences'),
+        }),
         expect.objectContaining({
           reason: 'pacer_shed',
           code: JsonRpcErrorCode.RateLimited,
@@ -1417,9 +1616,13 @@ describe('oeis_search_sequences', () => {
         (chars) => `1${'  \r\n'.repeat(chars / 4)}`,
         1_000,
       ],
-    ])('reads an echo of %s in linear time', (_shape, shape, from) => {
-      expectLinear(shape, from);
-    });
+    ])(
+      'reads an echo of %s in linear time',
+      (_shape, shape, from) => {
+        expectLinear(shape, from);
+      },
+      0,
+    );
 
     it.each<[string, (chars: number) => readonly [string, string], number]>([
       [
@@ -1437,8 +1640,61 @@ describe('oeis_search_sequences', () => {
         (chars) => ['1 '.repeat(chars / 2), `"${'#1 '.repeat(chars / 3)}`],
         1_000,
       ],
-    ])('aligns %s in linear time', (_label, shape, from) => {
-      expectLinear(shape, from);
+    ])(
+      'aligns %s in linear time',
+      (_label, shape, from) => {
+        expectLinear(shape, from);
+      },
+      0,
+    );
+
+    it('scans unknownPrefixes (closed and unclosed quotes) in linear time across a 64x span', {
+      timeout: 0,
+    }, () => {
+      const shapes: readonly {
+        build: (chars: number) => string;
+        expected: string[];
+      }[] = [
+        { build: (chars) => `"${'foo:bar '.repeat(Math.floor(chars / 8))}`, expected: [] },
+        { build: (chars) => '"a:b'.repeat(Math.floor(chars / 4)), expected: ['a'] },
+        { build: (chars) => `${'…'.repeat(chars)}\ny`, expected: [] },
+        { build: (chars) => `foo:x${'  \r\n'.repeat(Math.floor(chars / 4))}`, expected: ['foo'] },
+        { build: (chars) => `"${'…'.repeat(chars)}\ny`, expected: [] },
+        {
+          build: (chars) => `bar:1 "${'  \r\n'.repeat(Math.floor(chars / 4))}baz:2`,
+          expected: ['bar'],
+        },
+      ];
+      const sizes = [1_000, 8_000, 64_000];
+      const SPAN = 64;
+      const SAMPLES = 5;
+      const REPEAT = 5;
+      const inputs = sizes.map((n) => shapes.map((s) => s.build(n)));
+
+      for (const group of inputs) {
+        group.forEach((query, idx) => {
+          expect(unknownPrefixes(query)).toEqual(shapes[idx]?.expected);
+        });
+      }
+
+      const spent = sizes.map((): number[] => []);
+      for (let sample = 0; sample < SAMPLES; sample++) {
+        inputs.forEach((group, idx) => {
+          spent[idx]?.push(
+            cpuMs(() => {
+              for (let r = 0; r < REPEAT; r++) {
+                for (const query of group) unknownPrefixes(query);
+              }
+            }),
+          );
+        });
+      }
+
+      const fastest = spent.map((s) => Math.min(...s));
+      const smallest = fastest[0] ?? Number.NaN;
+      const largest = fastest.at(-1) ?? Number.NaN;
+      expect(largest / Math.max(smallest, 0.05)).toBeLessThan(SPAN * 4);
+      expect(largest / REPEAT).toBeLessThan(150);
     });
   });
 });

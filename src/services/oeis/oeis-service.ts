@@ -2,7 +2,7 @@
  * @fileoverview OEIS upstream client: one process-wide pacer (one request start per 10 s), a
  * deadline-bounded retry boundary around fetch + parse, per-path accept-list fetch boundaries, and
  * a byte-budgeted LRU cache. Serves records (`/A######?fmt=json`), searches (`/search?fmt=text`),
- * and b-files (`/A######/b######.txt`).
+ * b-files (`/A######/b######.txt`), and linked text files (`/A######/<file>`).
  * @module services/oeis/oeis-service
  */
 
@@ -24,13 +24,19 @@ import {
   withRetry,
 } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
+import type { ParsedOeisFileUrl } from './file-url.js';
 import { parseSearchText } from './internal-format.js';
 import { heapCharge, LruCache } from './lru-cache.js';
 import { normalizeRecord } from './normalize-record.js';
 import type {
   BFileOptions,
   BFileRead,
+  BFileStageOptions,
+  BFileStageRead,
+  BFileStageStopReason,
   BFileTerm,
+  FileRead,
+  ReadFileOptions,
   SearchPage,
   SearchParams,
   SequenceRecord,
@@ -74,6 +80,31 @@ const RECORD_TTL_MS = 24 * 60 * 60 * 1000;
 const MISSING_TTL_MS = 60 * 60 * 1000;
 const SEARCH_TTL_MS = 60 * 60 * 1000;
 const BFILE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** Default UTF-8 byte limit for {@link OeisService.readFile}. */
+export const DEFAULT_FILE_LIMIT_BYTES = 20_000;
+/** Maximum UTF-8 byte limit honored by {@link OeisService.readFile}. */
+export const MAX_FILE_LIMIT_BYTES = 500_000;
+const FILE_PART_BYTES = 1_048_576;
+const FILE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const BINARY_SNIFF_BYTES = 8_192;
+const FILE_ENTRY_OVERHEAD_BYTES = 256;
+const FILE_MAX_VERSION_RETRIES = 2;
+const CONTENT_RANGE = /^bytes (\d+)-(\d+)\/(\d+|\*)$/;
+const MIME_TOKEN = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/;
+const ALLOWED_APPLICATION_TYPES = new Set([
+  'application/json',
+  'application/xml',
+  'application/javascript',
+  'application/ecmascript',
+  'application/x-javascript',
+  'application/x-sh',
+  'application/x-tex',
+  'application/x-latex',
+  'application/x-perl',
+  'application/toml',
+  'application/yaml',
+  'application/x-yaml',
+]);
 /** A b-file pair line (oeis.org/SubmitB.html): `n a(n)`, separated by spaces or tabs. */
 const BFILE_LINE = /^\s*(-?\d+)[ \t]+(-?\d+)\s*$/;
 /**
@@ -83,16 +114,34 @@ const BFILE_LINE = /^\s*(-?\d+)[ \t]+(-?\d+)\s*$/;
 const SYNTHESIZED_BFILE = /^#\s*A\d{6,7}\s+\(b-file synthesized from sequence entry\)/;
 const HTML_START = /^\s*<(!doctype\s+html|html[\s>])/i;
 const DEFAULT_USER_AGENT = 'oeis-mcp-server (+https://github.com/cyanheads/oeis-mcp-server)';
+const UTF8_DECODER = new TextDecoder();
 
-/** A b-file's first page as cached: the read it answers with, and what reading later pages takes. */
-interface BFileHead {
+/** A b-file's first page as cached when the file exists. */
+interface BFileOkHead {
+  /** Clock instant (`this.now()`) when this head was fetched or last revalidated (`304`). */
+  fetchedAt: number;
+  /**
+   * Raw `Last-Modified` header from the `200`/`206` (or `304`) response, echoed as
+   * `If-Modified-Since` when revalidating a stale head.
+   */
+  lastModified?: string;
   /**
    * Present when later pages can be read: the strong ETag each page request is pinned to with
    * `If-Range`, the file size, and the offset just past the first page's last whole line.
    */
   paging?: { endByte: number; etag: string; size: number };
-  read: BFileRead;
+  read: BFileOk;
+  status: 'ok';
 }
+
+/** A b-file's first page as cached: the read it answers with, and what reading later pages takes. */
+type BFileHead =
+  | BFileOkHead
+  | {
+      paging?: undefined;
+      read: { status: 'missing' };
+      status: 'missing';
+    };
 
 /** One page of a b-file: its whole lines and where they sit in the file. */
 interface BFilePage {
@@ -105,6 +154,10 @@ interface BFilePage {
   headLost: boolean;
   /** Whole lines that are neither blank, a `#` comment, nor a pair; absent when none. */
   malformedLines?: number;
+  /** Malformed lines strictly past the 4 KiB overlap with the previous page; absent when none. */
+  ownMalformedLines?: number;
+  /** Index in `terms` where lines strictly past the 4 KiB overlap with the previous page start. */
+  ownStartIndex: number;
   /** Offset of the first whole line. */
   startByte: number;
   terms: BFileTerm[];
@@ -116,12 +169,52 @@ interface ParsedLines {
   terms: BFileTerm[];
 }
 
+/** Paging metadata for a linked file larger than 1 MiB. */
+interface FilePaging {
+  size: number;
+  validator: string;
+  validatorKind: 'etag' | 'last_modified';
+}
+
+/** A linked file's cached head (part 0 bytes, or a cached `not_found`/`not_text` outcome). */
+type FileHead =
+  | {
+      aNumber: string;
+      bytes: Uint8Array;
+      contentType: string;
+      cut: boolean;
+      fetchedAt: number;
+      firstMibOnly: boolean;
+      lastModified?: string;
+      modified?: string;
+      paging?: FilePaging;
+      sizeInBytes?: number;
+      status: 'ok';
+      url: string;
+    }
+  | {
+      aNumber: string;
+      fetchedAt: number;
+      status: 'not_found';
+      url: string;
+    }
+  | {
+      aNumber: string;
+      binary?: true;
+      contentType: string;
+      fetchedAt: number;
+      status: 'not_text';
+      url: string;
+    };
+
 type CachedValue =
   | { kind: 'record'; record: SequenceRecord; lastModified?: string }
   | { kind: 'missing' }
   | { kind: 'search'; page: SearchPage }
   | { kind: 'bfile'; head: BFileHead }
-  | { kind: 'bfile_page'; page: BFilePage };
+  | { kind: 'bfile_page'; aNumber: string; etag: string; page: BFilePage }
+  | { kind: 'file'; head: FileHead }
+  | { kind: 'file_part'; bytes: Uint8Array; url: string; validator: string };
 
 /** Cached under a record key while OEIS answers `404` for the A-number. */
 const MISSING: CachedValue = { kind: 'missing' };
@@ -130,6 +223,11 @@ type RecordOutcome =
   | { kind: 'ok'; record: SequenceRecord; lastModified?: string }
   | { kind: 'not_modified' }
   | { kind: 'missing' };
+
+type BFileHeadOutcome =
+  { kind: 'head'; head: BFileHead } | { kind: 'not_modified'; lastModified?: string };
+
+type FileHeadOutcome = { kind: 'head'; head: FileHead } | { kind: 'not_modified' };
 
 /** Constructor options — the injectable seams for tests. */
 export interface OeisServiceOptions {
@@ -148,6 +246,14 @@ export interface OeisServiceOptions {
 /** The canonical b-file URL of an A-number: `https://oeis.org/A######/b######.txt`. */
 export function bFileUrl(aNumber: string): string {
   return `${ORIGIN}/${aNumber}/b${aNumber.slice(1)}.txt`;
+}
+
+/**
+ * Byte charge for a cached raw `Uint8Array` chunk plus its string metadata. Charges raw bytes
+ * directly instead of `heapCharge(JSON.stringify(bytes))`, which expands 1 MiB to ~32.4 MiB.
+ */
+export function fileChunkCharge(byteLength: number, metadataChars = 0): number {
+  return byteLength + 2 * metadataChars + FILE_ENTRY_OVERHEAD_BYTES;
 }
 
 /** Discards an unread body so the connection is released. */
@@ -193,7 +299,7 @@ async function readCapped(
  */
 async function readText(res: Response, max: number): Promise<string> {
   const { bytes, overflowed } = await readCapped(res, max);
-  return overflowed ? '' : new TextDecoder().decode(bytes);
+  return overflowed ? '' : UTF8_DECODER.decode(bytes);
 }
 
 /**
@@ -216,10 +322,283 @@ async function unexpectedStatus(res: Response): Promise<McpError> {
 /** An upstream HTTP failure, including statuses that map to a caller-input error code. */
 class UnexpectedOeisStatus extends McpError {}
 
+/** A `206` b-file range response whose ETag did not match page 0's pinned version. */
+class MismatchedBFileEtag extends McpError {}
+
+/** True when a failure on an optional/secondary part read may degrade rather than abort the call. */
+function isOptionalPartFailure(err: unknown): err is McpError {
+  return (
+    err instanceof McpError &&
+    (err.code === JsonRpcErrorCode.Timeout ||
+      err.code === JsonRpcErrorCode.RateLimited ||
+      err.code === JsonRpcErrorCode.ServiceUnavailable ||
+      err instanceof UnexpectedOeisStatus)
+  );
+}
+
+/** Classifies a later-part error into a partial-staging stop reason, or `undefined` to rethrow. */
+function classifyStageStop(err: unknown): BFileStageStopReason | undefined {
+  if (!(err instanceof McpError)) return;
+  if (err instanceof MismatchedBFileEtag) return 'etag_changed';
+  if (err.code === JsonRpcErrorCode.Timeout) return 'deadline';
+  if (err.code === JsonRpcErrorCode.RateLimited) {
+    return err.data?.reason === 'pacer_shed' ? 'pacer_shed' : 'upstream_error';
+  }
+  if (err.code === JsonRpcErrorCode.ServiceUnavailable || err instanceof UnexpectedOeisStatus) {
+    return 'upstream_error';
+  }
+  return;
+}
+
 function headerInt(value: string | null): number | undefined {
   if (value === null) return;
   const n = Number(value.trim());
   return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+}
+
+function parseHttpDateIso(value: string | undefined): string | undefined {
+  if (!value) return;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined;
+}
+
+function strongEtag(res: Response): string | undefined {
+  const raw = res.headers.get('etag')?.trim();
+  return raw && !raw.startsWith('W/') && !raw.startsWith('w/') ? raw : undefined;
+}
+
+function parseContentRange(
+  header: string | null,
+): { end: number; start: number; total?: number } | undefined {
+  if (!header) return;
+  const match = CONTENT_RANGE.exec(header.trim());
+  if (!match) return;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) return;
+  const rawTotal = match[3];
+  if (rawTotal === '*') return { start, end };
+  const total = Number(rawTotal);
+  if (!Number.isSafeInteger(total) || total <= end) return;
+  return { start, end, total };
+}
+
+function normalizeMediaType(header: string | null): string | undefined {
+  if (!header) return;
+  const semi = header.indexOf(';');
+  const raw = (semi === -1 ? header : header.slice(0, semi)).trim().toLowerCase();
+  return MIME_TOKEN.test(raw) ? raw : undefined;
+}
+
+function classifyFileMediaType(
+  mime: string | undefined,
+  isHtmlPath: boolean,
+):
+  | { contentType: string; kind: 'allow' }
+  | { kind: 'html_interstitial' }
+  | { contentType: string; kind: 'not_text' } {
+  if (!mime) return { kind: 'not_text', contentType: 'unknown' };
+  if (mime === 'text/html') {
+    return isHtmlPath ? { kind: 'allow', contentType: mime } : { kind: 'html_interstitial' };
+  }
+  if (mime.startsWith('text/')) return { kind: 'allow', contentType: mime };
+  if (ALLOWED_APPLICATION_TYPES.has(mime)) return { kind: 'allow', contentType: mime };
+  if (
+    mime.startsWith('application/') &&
+    ((mime.endsWith('+json') && mime.length > 'application/+json'.length) ||
+      (mime.endsWith('+xml') && mime.length > 'application/+xml'.length))
+  ) {
+    return { kind: 'allow', contentType: mime };
+  }
+  return { kind: 'not_text', contentType: mime };
+}
+
+function hasLeadingNullByte(bytes: Uint8Array): boolean {
+  const end = Math.min(bytes.byteLength, BINARY_SNIFF_BYTES);
+  for (let i = 0; i < end; i++) {
+    if (bytes[i] === 0) return true;
+  }
+  return false;
+}
+
+function utf8SeqLength(lead: number): number {
+  if (lead < 0x80) return 1;
+  if (lead >= 0xc2 && lead <= 0xdf) return 2;
+  if (lead >= 0xe0 && lead <= 0xef) return 3;
+  if (lead >= 0xf0 && lead <= 0xf4) return 4;
+  return 1;
+}
+
+/**
+ * Computes the end length of a non-EOF byte window (`bytes.byteLength >= 1`). Prefers snapping
+ * right after the last `\n` (`0x0A`); when no `\n` fits, backs off at most 3 bytes to avoid
+ * splitting a trailing multi-byte UTF-8 character while keeping at least 1 byte so `nextOffset`
+ * always advances past `offset`.
+ */
+function snapUtf8Boundary(bytes: Uint8Array): number {
+  const len = bytes.byteLength;
+  let idx = len - 1;
+  while (idx >= 0 && len - 1 - idx < 3 && ((bytes[idx] ?? 0) & 0xc0) === 0x80) {
+    idx--;
+  }
+  if (idx < 0) return len;
+  const needed = utf8SeqLength(bytes[idx] ?? 0);
+  const trailing = len - idx;
+  if (trailing < needed && idx > 0) return idx;
+  return len;
+}
+
+function snapSliceLength(bytes: Uint8Array): number {
+  const lastLf = bytes.lastIndexOf(LINE_FEED);
+  if (lastLf !== -1) return lastLf + 1;
+  return snapUtf8Boundary(bytes);
+}
+
+function fileHeadKey(url: string): string {
+  return `file:${url}`;
+}
+
+function filePartKey(url: string, partIndex: number, validator: string): string {
+  return `file_part:${JSON.stringify([url, partIndex, validator])}`;
+}
+
+function fileHeadCharge(head: FileHead): number {
+  const baseChars = head.url.length + head.aNumber.length;
+  if (head.status === 'not_found') return fileChunkCharge(0, baseChars);
+  if (head.status === 'not_text') {
+    return fileChunkCharge(0, baseChars + head.contentType.length);
+  }
+  const metaChars =
+    baseChars +
+    head.contentType.length +
+    (head.lastModified?.length ?? 0) +
+    (head.modified?.length ?? 0) +
+    (head.paging?.validator.length ?? 0);
+  return fileChunkCharge(head.bytes.byteLength, metaChars);
+}
+
+function filePartCharge(url: string, validator: string, byteLength: number): number {
+  return fileChunkCharge(byteLength, url.length + validator.length);
+}
+
+/**
+ * Reads a linked file's part 0 from a `200`, `206`, or `404`. Checks `404` first (before
+ * `Content-Type`, since OEIS 404 bodies are `text/html`), filters disallowed media types unread,
+ * rejects `text/html` on non-HTML paths as retryable `upstream_unparseable`, sniffs the first
+ * 8 KiB for NUL bytes, and pins later 1 MiB parts with `strongEtag ?? lastModified`.
+ */
+async function readFileHead(
+  res: Response,
+  parsedUrl: ParsedOeisFileUrl,
+  fetchedAt: number,
+): Promise<FileHead> {
+  if (res.status === 404) {
+    await discard(res);
+    return {
+      status: 'not_found',
+      aNumber: parsedUrl.aNumber,
+      url: parsedUrl.url,
+      fetchedAt,
+    };
+  }
+  const media = classifyFileMediaType(
+    normalizeMediaType(res.headers.get('content-type')),
+    parsedUrl.isHtmlPath,
+  );
+  if (media.kind === 'html_interstitial') {
+    await discard(res);
+    throw serviceUnavailable(
+      'OEIS returned an HTML page in place of a linked text file, likely a maintenance page.',
+      { reason: 'upstream_unparseable' },
+    );
+  }
+  if (media.kind === 'not_text') {
+    await discard(res);
+    return {
+      status: 'not_text',
+      aNumber: parsedUrl.aNumber,
+      url: parsedUrl.url,
+      contentType: media.contentType,
+      fetchedAt,
+    };
+  }
+
+  const range =
+    res.status === 206 ? parseContentRange(res.headers.get('content-range')) : undefined;
+  if (
+    res.status === 206 &&
+    (range?.start !== 0 ||
+      range.end >= FILE_PART_BYTES ||
+      (range.total !== undefined && range.end !== Math.min(FILE_PART_BYTES, range.total) - 1))
+  ) {
+    await discard(res);
+    throw serviceUnavailable(
+      'OEIS answered a file range request with an unexpected Content-Range header.',
+      { reason: 'upstream_unparseable' },
+    );
+  }
+
+  const { bytes, overflowed } = await readCapped(res, FILE_PART_BYTES);
+  const sizeInBytes =
+    res.status === 206 ? range?.total : headerInt(res.headers.get('content-length'));
+  if (
+    (res.status === 206 &&
+      range &&
+      (overflowed || bytes.byteLength !== range.end - range.start + 1)) ||
+    (res.status === 200 &&
+      !overflowed &&
+      sizeInBytes !== undefined &&
+      bytes.byteLength !== sizeInBytes)
+  ) {
+    throw serviceUnavailable('OEIS answered a file request with a body of the wrong length.', {
+      reason: 'upstream_unparseable',
+    });
+  }
+
+  if (hasLeadingNullByte(bytes)) {
+    return {
+      status: 'not_text',
+      aNumber: parsedUrl.aNumber,
+      url: parsedUrl.url,
+      contentType: media.contentType,
+      binary: true,
+      fetchedAt,
+    };
+  }
+
+  const cut =
+    overflowed ||
+    (sizeInBytes !== undefined && sizeInBytes > bytes.byteLength) ||
+    (res.status === 206 && sizeInBytes === undefined && bytes.byteLength === FILE_PART_BYTES);
+  const rawLastModified = res.headers.get('last-modified')?.trim() || undefined;
+  const modified = parseHttpDateIso(rawLastModified);
+  const lastModified = modified !== undefined ? rawLastModified : undefined;
+  const etag = strongEtag(res);
+  const ranged =
+    res.status === 206 || res.headers.get('accept-ranges')?.trim().toLowerCase() === 'bytes';
+  const paging: FilePaging | undefined =
+    cut && ranged && sizeInBytes !== undefined
+      ? etag
+        ? { size: sizeInBytes, validator: etag, validatorKind: 'etag' }
+        : lastModified
+          ? { size: sizeInBytes, validator: lastModified, validatorKind: 'last_modified' }
+          : undefined
+      : undefined;
+
+  return {
+    status: 'ok',
+    aNumber: parsedUrl.aNumber,
+    url: parsedUrl.url,
+    contentType: media.contentType,
+    bytes,
+    cut,
+    firstMibOnly: cut && !paging,
+    fetchedAt,
+    ...(sizeInBytes !== undefined && { sizeInBytes }),
+    ...(modified !== undefined && { modified }),
+    ...(lastModified !== undefined && { lastModified }),
+    ...(paging !== undefined && { paging }),
+  };
 }
 
 function parseRecordBody(text: string): SequenceRecord {
@@ -288,14 +667,14 @@ function parseBFile(text: string, cut: boolean): ParsedLines {
  * 1 MiB and then cancelled, so the cap holds either way. Later pages can be read when the file is
  * larger, its size is stated, it carries a strong ETag, and upstream serves byte ranges.
  */
-async function readHead(res: Response): Promise<BFileHead> {
+async function readHead(res: Response, fetchedAt: number): Promise<BFileHead> {
   if (res.status === 404) {
     await discard(res);
-    return { read: { status: 'missing' } };
+    return { status: 'missing', read: { status: 'missing' } };
   }
   const { bytes, overflowed } = await readCapped(res, BFILE_PAGE_BYTES);
-  const text = new TextDecoder().decode(bytes);
-  if (SYNTHESIZED_BFILE.test(text)) return { read: { status: 'missing' } };
+  const text = UTF8_DECODER.decode(bytes);
+  if (SYNTHESIZED_BFILE.test(text)) return { status: 'missing', read: { status: 'missing' } };
   const sizeInBytes =
     res.status === 206
       ? headerInt(res.headers.get('content-range')?.split('/')[1] ?? null)
@@ -304,6 +683,9 @@ async function readHead(res: Response): Promise<BFileHead> {
   const { malformedLines, terms } = parseBFile(text, cut);
   const first = terms[0];
   const last = terms.at(-1);
+  const rawLastModified = res.headers.get('last-modified')?.trim() || undefined;
+  const bFileModified = parseHttpDateIso(rawLastModified);
+  const lastModified = bFileModified !== undefined ? rawLastModified : undefined;
   const etag = res.headers.get('etag');
   const ranged =
     res.status === 206 || res.headers.get('accept-ranges')?.trim().toLowerCase() === 'bytes';
@@ -312,12 +694,16 @@ async function readHead(res: Response): Promise<BFileHead> {
       ? { endByte: bytes.lastIndexOf(LINE_FEED) + 1, etag, size: sizeInBytes }
       : undefined;
   return {
+    status: 'ok',
+    fetchedAt,
+    ...(lastModified !== undefined && { lastModified }),
     read: {
       status: 'ok',
       terms,
       ...(first && { firstIndex: first.n }),
       ...(last && { lastIndex: last.n }),
       ...(sizeInBytes !== undefined && { sizeInBytes }),
+      ...(bFileModified !== undefined && { bFileModified }),
       cut,
       ...(cut && !paging && { firstMibOnly: true }),
       ...(malformedLines > 0 && { malformedLines }),
@@ -329,16 +715,28 @@ async function readHead(res: Response): Promise<BFileHead> {
 /**
  * The whole lines of a page read from byte `start`. Its first line is always dropped: a range can
  * open mid-line, and the overlap makes that line whole in the previous page. A trailing partial line
- * is dropped too, unless the page ends the file.
+ * is dropped too, unless the page ends the file. Lines ending before `BFILE_OVERLAP_BYTES` were
+ * already whole in the previous page; `ownStartIndex` and `ownMalformedLines` mark the boundary so
+ * sequential staging appends each line and counts each malformed line once.
  */
 function parsePage(bytes: Uint8Array, start: number, final: boolean): BFilePage {
   const firstBreak = bytes.indexOf(LINE_FEED);
   const from = firstBreak === -1 ? bytes.length : firstBreak + 1;
   const to = Math.max(from, final ? bytes.length : bytes.lastIndexOf(LINE_FEED) + 1);
-  const { malformedLines, terms } = parsePairs(new TextDecoder().decode(bytes.subarray(from, to)));
+  const lastOverlapBreak = bytes.subarray(0, BFILE_OVERLAP_BYTES).lastIndexOf(LINE_FEED);
+  const ownFrom = Math.max(from, lastOverlapBreak + 1);
+  const overlap =
+    ownFrom > from
+      ? parsePairs(UTF8_DECODER.decode(bytes.subarray(from, ownFrom)))
+      : { malformedLines: 0, terms: [] };
+  const own = parsePairs(UTF8_DECODER.decode(bytes.subarray(ownFrom, to)));
+  const malformedLines = overlap.malformedLines + own.malformedLines;
+  const terms = overlap.terms.length ? overlap.terms.concat(own.terms) : own.terms;
   return {
     endByte: start + to,
     headLost: firstBreak === -1 || firstBreak >= BFILE_OVERLAP_BYTES,
+    ownStartIndex: overlap.terms.length,
+    ...(own.malformedLines > 0 && { ownMalformedLines: own.malformedLines }),
     startByte: start + from,
     terms,
     ...(malformedLines > 0 && { malformedLines }),
@@ -465,7 +863,8 @@ export class OeisService {
    * `If-Modified-Since` (a `304` refreshes it without a body). A `404` is remembered for 1 h, or
    * until a fresh search row lists the entry, so a repeated missing A-number makes no further
    * request. A record fetched or revalidated with a `bFileUrl` drops the A-number's cached b-file
-   * miss (never a cached file), so the next `getBFile` asks the b-file path again.
+   * miss, and one whose `modified` instant is strictly newer than a cached `ok` b-file's
+   * `fetchedAt` expires that b-file head for `If-Modified-Since` revalidation on its next read.
    *
    * @returns The record, or `undefined` when OEIS answers `404` for the A-number.
    */
@@ -528,6 +927,8 @@ export class OeisService {
     if (bFile?.value.kind === 'bfile' && bFile.value.head.read.status === 'missing') {
       this.cache.delete(`bfile:${aNumber}`);
     }
+    this.expireOutdatedFiles(aNumber, fresh.record.modified);
+    this.expireOutdatedBFile(aNumber, fresh.record.modified);
     this.cache.set(
       key,
       {
@@ -582,13 +983,16 @@ export class OeisService {
   }
 
   /**
-   * Expires what a page's rows prove outdated, so the next record read asks OEIS again: a
-   * remembered `404` for an entry a row lists, and a record a row shows a later edit for (compared
-   * as instants; that read revalidates with `If-Modified-Since`). Makes no request, and leaves a
-   * record alone when either side has no edit time.
+   * Expires what a page's rows prove outdated, so the next read asks OEIS again: a remembered
+   * `404` for an entry a row lists, a record a row shows a later edit for, and cached `ok`
+   * b-file / linked-file heads whose `fetchedAt` precedes the row's `modified` instant (each later
+   * read revalidates with `If-Modified-Since`). Makes no request, and leaves an entry alone when
+   * the edit time is absent or unreadable.
    */
   private expireOutdatedRecords(rows: readonly SequenceSummary[]): void {
     for (const { aNumber, modified } of rows) {
+      this.expireOutdatedFiles(aNumber, modified);
+      this.expireOutdatedBFile(aNumber, modified);
       const cached = this.cache.peek(`record:${aNumber}`);
       if (!cached) continue;
       const { value } = cached;
@@ -603,11 +1007,389 @@ export class OeisService {
   }
 
   /**
+   * Expires a cached `ok` b-file head for `aNumber` (`expiresAt = now`, retaining it in the LRU for
+   * `If-Modified-Since` revalidation) when a freshly fetched/revalidated record or freshly fetched
+   * search row reports a valid `modified` timestamp strictly newer than the head's `fetchedAt`.
+   * Cache hits must never call this; `missing` b-file heads keep their own `bFileUrl` rule.
+   */
+  private expireOutdatedBFile(aNumber: string, modified: string | undefined): void {
+    if (modified === undefined) return;
+    const modifiedMs = Date.parse(modified);
+    if (!Number.isFinite(modifiedMs)) return;
+    const cached = this.cache.peek(`bfile:${aNumber}`);
+    if (
+      cached?.value.kind === 'bfile' &&
+      cached.value.head.status === 'ok' &&
+      modifiedMs > cached.value.head.fetchedAt
+    ) {
+      cached.expiresAt = this.now();
+    }
+  }
+
+  /**
+   * Expires cached linked file heads for `aNumber` when a freshly fetched/revalidated record or
+   * freshly fetched search row reports a valid `modified` timestamp strictly newer than each head's
+   * `fetchedAt`. Cache hits must never call this.
+   */
+  private expireOutdatedFiles(aNumber: string, modified: string | undefined): void {
+    if (modified === undefined) return;
+    const modifiedMs = Date.parse(modified);
+    if (!Number.isFinite(modifiedMs)) return;
+    const now = this.now();
+    for (const [, entry] of this.cache.entries()) {
+      if (entry.value.kind !== 'file') continue;
+      const { head } = entry.value;
+      if (head.aNumber === aNumber && modifiedMs > head.fetchedAt) {
+        entry.expiresAt = now;
+      }
+    }
+  }
+
+  /**
+   * Reads a slice of one contributor-linked text file under `https://oeis.org/A######/<file>`.
+   * Reads part 0 first (revalidating stale `ok` heads with `If-Modified-Since`), then at most two
+   * 1 MiB parts (`startPart`, optional `startPart + 1`) pinned with `If-Range` (`strong ETag ??
+   * Last-Modified`), sharing one call deadline. Raw `Uint8Array` chunks are cached in the LRU by
+   * raw byte length.
+   */
+  async readFile(
+    parsedUrl: ParsedOeisFileUrl,
+    ctx: Context,
+    options: ReadFileOptions = {},
+  ): Promise<FileRead> {
+    ctx.signal.throwIfAborted();
+    const startedAt = Date.now();
+    const deadlineMs = options.deadlineMs ?? DEFAULT_DEADLINE_MS;
+    const remainingMs = () => Math.max(0, deadlineMs - (Date.now() - startedAt));
+    const offset = Math.max(0, Math.trunc(options.offset ?? 0));
+    const limit = Math.min(
+      MAX_FILE_LIMIT_BYTES,
+      Math.max(1, Math.trunc(options.limit ?? DEFAULT_FILE_LIMIT_BYTES)),
+    );
+
+    const head = await this.getFileHead(parsedUrl, ctx, remainingMs());
+    return this.sliceFile(parsedUrl, head, offset, limit, ctx, remainingMs);
+  }
+
+  private cacheFileHead(head: FileHead): void {
+    const ttl = head.status === 'not_found' ? MISSING_TTL_MS : FILE_TTL_MS;
+    this.cache.set(
+      fileHeadKey(head.url),
+      { kind: 'file', head },
+      fileHeadCharge(head),
+      head.fetchedAt + ttl,
+    );
+  }
+
+  private refreshFilePartTtls(url: string, validator: string, expiresAt: number): void {
+    for (const [, entry] of this.cache.entries()) {
+      if (
+        entry.value.kind === 'file_part' &&
+        entry.value.url === url &&
+        entry.value.validator === validator
+      ) {
+        entry.expiresAt = expiresAt;
+      }
+    }
+  }
+
+  private async getFileHead(
+    parsedUrl: ParsedOeisFileUrl,
+    ctx: Context,
+    deadlineMs: number,
+  ): Promise<FileHead> {
+    const key = fileHeadKey(parsedUrl.url);
+    const cached = this.cache.get(key);
+    if (cached?.value.kind === 'file' && cached.expiresAt > this.now()) {
+      ctx.log.debug('OEIS linked file cache hit', { url: parsedUrl.url });
+      return cached.value.head;
+    }
+    const staleOk =
+      cached?.value.kind === 'file' && cached.value.head.status === 'ok'
+        ? cached.value.head
+        : undefined;
+
+    const outcome = await this.call<FileHeadOutcome>(
+      'readFile',
+      parsedUrl.url,
+      [200, 206, 304, 404],
+      {
+        ...UNENCODED,
+        Range: `bytes=0-${FILE_PART_BYTES - 1}`,
+        ...(staleOk?.lastModified && { 'If-Modified-Since': staleOk.lastModified }),
+      },
+      async (res) => {
+        if (res.status === 304) {
+          await discard(res);
+          return { kind: 'not_modified' };
+        }
+        return { kind: 'head', head: await readFileHead(res, parsedUrl, this.now()) };
+      },
+      ctx,
+      deadlineMs,
+    );
+
+    if (outcome.kind === 'not_modified') {
+      if (!staleOk?.lastModified) {
+        throw serviceUnavailable(
+          'OEIS answered 304 Not Modified to a request with no cached copy.',
+          {
+            reason: 'upstream_unparseable',
+          },
+        );
+      }
+      const refreshedAt = this.now();
+      const refreshed: FileHead = { ...staleOk, fetchedAt: refreshedAt };
+      this.cacheFileHead(refreshed);
+      if (refreshed.paging) {
+        this.refreshFilePartTtls(
+          refreshed.url,
+          refreshed.paging.validator,
+          refreshedAt + FILE_TTL_MS,
+        );
+      }
+      return refreshed;
+    }
+
+    this.cacheFileHead(outcome.head);
+    return outcome.head;
+  }
+
+  private async sliceFile(
+    parsedUrl: ParsedOeisFileUrl,
+    initialHead: FileHead,
+    offset: number,
+    limit: number,
+    ctx: Context,
+    remainingMs: () => number,
+  ): Promise<FileRead> {
+    let head = initialHead;
+    let versionRetries = 0;
+
+    while (true) {
+      if (head.status === 'not_found') return { status: 'not_found' };
+      if (head.status === 'not_text') {
+        return {
+          status: 'not_text',
+          contentType: head.contentType,
+          ...(head.binary && { binary: true }),
+        };
+      }
+
+      const base = {
+        status: 'ok' as const,
+        url: head.url,
+        aNumber: head.aNumber,
+        contentType: head.contentType,
+        ...(head.sizeInBytes !== undefined && { sizeInBytes: head.sizeInBytes }),
+        ...(head.modified !== undefined && { modified: head.modified }),
+        ...(head.firstMibOnly && { firstMibOnly: true as const }),
+        offset,
+      };
+
+      const knownTotal = head.sizeInBytes ?? (!head.cut ? head.bytes.byteLength : undefined);
+      if (knownTotal !== undefined && offset >= knownTotal) {
+        return {
+          ...base,
+          text: '',
+          shownBytes: 0,
+          ...(offset > 0 && { pastEnd: true as const }),
+        };
+      }
+
+      const finishSlice = (
+        windowBytes: Uint8Array,
+        reachedEnd: boolean,
+        extra?: { arbitraryCut?: boolean; nextPartUnavailable?: true },
+      ): FileRead => {
+        const sliceLen = reachedEnd
+          ? extra?.arbitraryCut
+            ? snapUtf8Boundary(windowBytes)
+            : windowBytes.byteLength
+          : snapSliceLength(windowBytes);
+        return {
+          ...base,
+          text: UTF8_DECODER.decode(windowBytes.subarray(0, sliceLen)),
+          shownBytes: sliceLen,
+          ...(!reachedEnd && { nextOffset: offset + sliceLen }),
+          ...(extra?.nextPartUnavailable && { nextPartUnavailable: true as const }),
+        };
+      };
+
+      const { paging } = head;
+      if (!paging) {
+        if (offset >= head.bytes.byteLength) {
+          return { ...base, text: '', shownBytes: 0 };
+        }
+        const end = Math.min(offset + limit, head.bytes.byteLength);
+        return finishSlice(head.bytes.subarray(offset, end), end >= head.bytes.byteLength, {
+          arbitraryCut: head.cut,
+        });
+      }
+
+      const startPart = Math.floor(offset / FILE_PART_BYTES);
+      const startPartOffset = offset - startPart * FILE_PART_BYTES;
+      const wantEnd = Math.min(offset + limit, paging.size);
+      const endPart = Math.floor((wantEnd - 1) / FILE_PART_BYTES);
+
+      let partA: Uint8Array;
+      if (startPart === 0) {
+        partA = head.bytes;
+      } else {
+        const cachedPart = this.cache.get(filePartKey(head.url, startPart, paging.validator));
+        if (cachedPart?.value.kind === 'file_part' && cachedPart.expiresAt > this.now()) {
+          ctx.log.debug('OEIS linked file part cache hit', { url: head.url, part: startPart });
+          partA = cachedPart.value.bytes;
+        } else {
+          const fetched = await this.readFilePart(parsedUrl, paging, startPart, ctx, remainingMs());
+          if ('changed' in fetched) {
+            if (versionRetries >= FILE_MAX_VERSION_RETRIES) {
+              throw serviceUnavailable(
+                'OEIS linked file changed repeatedly while reading a byte range.',
+                { reason: 'upstream_unparseable', retryable: false },
+              );
+            }
+            versionRetries++;
+            head = fetched.changed;
+            continue;
+          }
+          partA = fetched.bytes;
+        }
+      }
+
+      if (endPart === startPart) {
+        return finishSlice(
+          partA.subarray(startPartOffset, startPartOffset + (wantEnd - offset)),
+          wantEnd >= paging.size,
+        );
+      }
+
+      const firstChunk = partA.subarray(startPartOffset);
+      let partB: Uint8Array | undefined;
+      const cachedNext = this.cache.get(filePartKey(head.url, endPart, paging.validator));
+      if (cachedNext?.value.kind === 'file_part' && cachedNext.expiresAt > this.now()) {
+        ctx.log.debug('OEIS linked file part cache hit', { url: head.url, part: endPart });
+        partB = cachedNext.value.bytes;
+      } else {
+        const deadline = remainingMs();
+        if (deadline > 1) {
+          try {
+            const fetchedNext = await this.readFilePart(parsedUrl, paging, endPart, ctx, deadline);
+            ctx.signal.throwIfAborted();
+            if ('bytes' in fetchedNext) {
+              partB = fetchedNext.bytes;
+            }
+            // A `{ changed }` replacement is already cached for the next call; keep this snapshot.
+          } catch (err) {
+            ctx.signal.throwIfAborted();
+            if (!isOptionalPartFailure(err)) throw err;
+            ctx.log.debug('OEIS optional linked file part unavailable', {
+              url: head.url,
+              part: endPart,
+              code: err.code,
+            });
+          }
+        }
+      }
+
+      if (partB) {
+        const needFromB = wantEnd - endPart * FILE_PART_BYTES;
+        const combined = new Uint8Array(firstChunk.byteLength + needFromB);
+        combined.set(firstChunk, 0);
+        combined.set(partB.subarray(0, needFromB), firstChunk.byteLength);
+        return finishSlice(combined, wantEnd >= paging.size);
+      }
+
+      return finishSlice(firstChunk, false, { nextPartUnavailable: true });
+    }
+  }
+
+  private async readFilePart(
+    parsedUrl: ParsedOeisFileUrl,
+    paging: FilePaging,
+    partIndex: number,
+    ctx: Context,
+    deadlineMs: number,
+  ): Promise<{ bytes: Uint8Array } | { changed: FileHead }> {
+    const start = partIndex * FILE_PART_BYTES;
+    const end = Math.min((partIndex + 1) * FILE_PART_BYTES, paging.size) - 1;
+    const expectedLength = end - start + 1;
+    const outcome = await this.call<{ bytes: Uint8Array } | { changed: FileHead }>(
+      'readFilePart',
+      parsedUrl.url,
+      [200, 206, 404],
+      { ...UNENCODED, Range: `bytes=${start}-${end}`, 'If-Range': paging.validator },
+      async (res) => {
+        if (res.status !== 206) {
+          return { changed: await readFileHead(res, parsedUrl, this.now()) };
+        }
+        const mimeHeader = res.headers.get('content-type');
+        if (mimeHeader !== null) {
+          const media = classifyFileMediaType(normalizeMediaType(mimeHeader), parsedUrl.isHtmlPath);
+          if (media.kind === 'html_interstitial') {
+            await discard(res);
+            throw serviceUnavailable(
+              'OEIS returned an HTML page in place of a linked text file, likely a maintenance page.',
+              { reason: 'upstream_unparseable' },
+            );
+          }
+        }
+        const rangeMatches =
+          res.headers.get('content-range')?.trim() === `bytes ${start}-${end}/${paging.size}`;
+        const respValidator =
+          paging.validatorKind === 'etag'
+            ? (res.headers.get('etag')?.trim() ?? null)
+            : (res.headers.get('last-modified')?.trim() ?? null);
+        if (!rangeMatches || (respValidator !== null && respValidator !== paging.validator)) {
+          await discard(res);
+          const cached = this.cache.peek(fileHeadKey(parsedUrl.url))?.value;
+          if (
+            cached?.kind === 'file' &&
+            cached.head.status === 'ok' &&
+            cached.head.paging === paging
+          ) {
+            this.cache.delete(fileHeadKey(parsedUrl.url));
+          }
+          throw serviceUnavailable(
+            'OEIS answered a file range request from another range or version of the file.',
+            { reason: 'upstream_unparseable', retryable: false },
+          );
+        }
+        const { bytes, overflowed } = await readCapped(res, expectedLength);
+        if (overflowed || bytes.byteLength !== expectedLength) {
+          throw serviceUnavailable(
+            'OEIS answered a file range request with a body of the wrong length.',
+            { reason: 'upstream_unparseable' },
+          );
+        }
+        return { bytes };
+      },
+      ctx,
+      deadlineMs,
+    );
+    ctx.signal.throwIfAborted();
+    if ('changed' in outcome) {
+      this.cacheFileHead(outcome.changed);
+      return outcome;
+    }
+    this.cache.set(
+      filePartKey(parsedUrl.url, partIndex, paging.validator),
+      { kind: 'file_part', bytes: outcome.bytes, url: parsedUrl.url, validator: paging.validator },
+      filePartCharge(parsedUrl.url, paging.validator, outcome.bytes.byteLength),
+      this.now() + FILE_TTL_MS,
+    );
+    return outcome;
+  }
+
+  /**
    * Reads an entry's b-file from its canonical path. The first page, bytes 0 to 1 MiB − 1, is read on
    * every call. The service seeks to `fromIndex` and may read one adjacent page to fill a short
-   * slice. Pages are cached for 7 days: the first under the A-number, a later one under its index
-   * and the first page's ETag. A miss is cached as long, unless `getRecord` drops it on a record
-   * that lists the b-file.
+   * slice. Pages are cached for 7 days (or until a freshly fetched/revalidated record or search row
+   * shows a newer `modified` instant): the first under the A-number, a later one under its index
+   * and the first page's ETag. Stale `ok` heads carrying a `Last-Modified` validator revalidate
+   * with `If-Modified-Since` (a `304` refreshes `fetchedAt`, the head TTL, and cached same-ETag
+   * later-page TTLs). A miss is cached as long, unless `getRecord` drops it on a record that lists
+   * the b-file.
    *
    * @returns `{ status: 'missing' }` when the entry has no b-file: OEIS answers `404`, or `200` with
    *   a file it synthesized from the data line.
@@ -620,24 +1402,212 @@ export class OeisService {
     const deadlineMs = options.deadlineMs ?? DEFAULT_DEADLINE_MS;
     const remainingMs = () => Math.max(0, deadlineMs - (Date.now() - startedAt));
 
+    const head = await this.getBFileHead(aNumber, ctx, remainingMs());
+    return this.locate(aNumber, head, options, ctx, remainingMs);
+  }
+
+  /**
+   * Reads an entry's b-file sequentially from page 0 across cached and paced 1 MiB parts within
+   * one call deadline for DataCanvas staging. Deduplicates the 4 KiB overlap between adjacent
+   * parts and pins every later part to page 0's strong ETag. If a later part cannot be read
+   * (`first_mib_only`, `etag_changed`, `pacer_shed`, `deadline`, or `upstream_error`), returns the
+   * consistent prefix read so far with `stageComplete: false` and `stagedThrough`. Failures on
+   * part 0 and caller cancellation always propagate.
+   */
+  async readBFileForStaging(
+    aNumber: string,
+    ctx: Context,
+    options: BFileStageOptions = {},
+  ): Promise<BFileStageRead> {
+    ctx.signal.throwIfAborted();
+    const startedAt = Date.now();
+    const deadlineMs = options.deadlineMs ?? DEFAULT_DEADLINE_MS;
+    const remainingMs = () => Math.max(0, deadlineMs - (Date.now() - startedAt));
+
+    const head = await this.getBFileHead(aNumber, ctx, remainingMs());
+    if (head.status === 'missing') return { status: 'missing' };
+
+    const { paging, read } = head;
+    const baseMeta = {
+      ...(read.bFileModified !== undefined && { bFileModified: read.bFileModified }),
+      ...(read.sizeInBytes !== undefined && { sizeInBytes: read.sizeInBytes }),
+    };
+
+    if (!paging) {
+      const common = {
+        status: 'ok' as const,
+        terms: [...read.terms],
+        ...(read.firstIndex !== undefined && { firstIndex: read.firstIndex }),
+        ...(read.lastIndex !== undefined && { lastIndex: read.lastIndex }),
+        ...(read.malformedLines && { malformedLines: read.malformedLines }),
+        ...baseMeta,
+      };
+      return read.cut
+        ? {
+            ...common,
+            stageComplete: false,
+            stopReason: 'first_mib_only',
+            cut: true,
+            ...(read.lastIndex !== undefined && { stagedThrough: read.lastIndex }),
+          }
+        : { ...common, stageComplete: true, cut: false };
+    }
+
+    const lastPage = Math.floor((paging.size - 1) / BFILE_PAGE_BYTES);
+    const terms: BFileTerm[] = [...read.terms];
+    let malformedLines = read.malformedLines ?? 0;
+    let skippedLine = false;
+    let stopReason: BFileStageStopReason | undefined;
+
+    for (let index = 1; index <= lastPage; index++) {
+      ctx.signal.throwIfAborted();
+
+      const key = pageKey(aNumber, index, paging.etag);
+      const cached = this.cache.get(key);
+      let page: BFilePage;
+      if (cached?.value.kind === 'bfile_page' && cached.expiresAt > this.now()) {
+        ctx.log.debug('OEIS b-file stage part cache hit', { aNumber, index });
+        page = cached.value.page;
+      } else {
+        const left = remainingMs();
+        if (left <= 1) {
+          stopReason = 'deadline';
+          break;
+        }
+        let fetched: BFilePage | BFileHead;
+        try {
+          fetched = await this.readPage(aNumber, paging, index, ctx, left);
+        } catch (err) {
+          ctx.signal.throwIfAborted();
+          const reason = classifyStageStop(err);
+          if (!reason) throw err;
+          ctx.log.debug('OEIS b-file staging stopped early', {
+            aNumber,
+            index,
+            stopReason: reason,
+            code: err instanceof McpError ? err.code : undefined,
+          });
+          stopReason = reason;
+          break;
+        }
+        ctx.signal.throwIfAborted();
+        if ('read' in fetched) {
+          // Upstream answered 200 or 404 (If-Range mismatch): readPage cached the new head.
+          // Stop here so staged rows never mix two versions of the b-file.
+          stopReason = 'etag_changed';
+          break;
+        }
+        page = fetched;
+      }
+
+      for (let i = page.ownStartIndex; i < page.terms.length; i++) {
+        const term = page.terms[i];
+        if (term) terms.push(term);
+      }
+      if (page.ownMalformedLines) malformedLines += page.ownMalformedLines;
+      if (page.headLost) skippedLine = true;
+    }
+
+    const firstIndex = terms[0]?.n;
+    const lastIndex = terms.at(-1)?.n;
+    const common = {
+      status: 'ok' as const,
+      terms,
+      ...(firstIndex !== undefined && { firstIndex }),
+      ...(lastIndex !== undefined && { lastIndex }),
+      ...(malformedLines > 0 && { malformedLines }),
+      ...(skippedLine && { skippedLine: true as const }),
+      sizeInBytes: paging.size,
+      ...(read.bFileModified !== undefined && { bFileModified: read.bFileModified }),
+    };
+
+    if (stopReason !== undefined) {
+      return {
+        ...common,
+        stageComplete: false,
+        stopReason,
+        cut: true,
+        ...(lastIndex !== undefined && { stagedThrough: lastIndex }),
+      };
+    }
+
+    return {
+      ...common,
+      stageComplete: true,
+      cut: false,
+    };
+  }
+
+  private async getBFileHead(
+    aNumber: string,
+    ctx: Context,
+    deadlineMs: number,
+  ): Promise<BFileHead> {
     const cached = this.cache.get(`bfile:${aNumber}`);
-    let head: BFileHead;
     if (cached?.value.kind === 'bfile' && cached.expiresAt > this.now()) {
       ctx.log.debug('OEIS b-file cache hit', { aNumber });
-      head = cached.value.head;
-    } else {
-      head = await this.call(
-        'getBFile',
-        bFileUrl(aNumber),
-        [200, 206, 404],
-        { ...UNENCODED, Range: `bytes=0-${BFILE_PAGE_BYTES - 1}` },
-        readHead,
-        ctx,
-        remainingMs(),
-      );
-      this.cacheHead(aNumber, head);
+      return cached.value.head;
     }
-    return this.locate(aNumber, head, options, ctx, remainingMs);
+    const staleOk =
+      cached?.value.kind === 'bfile' && cached.value.head.status === 'ok'
+        ? cached.value.head
+        : undefined;
+    const ifModifiedSince = staleOk?.lastModified;
+    const outcome = await this.call<BFileHeadOutcome>(
+      'getBFile',
+      bFileUrl(aNumber),
+      [200, 206, 304, 404],
+      {
+        ...UNENCODED,
+        Range: `bytes=0-${BFILE_PAGE_BYTES - 1}`,
+        ...(ifModifiedSince && { 'If-Modified-Since': ifModifiedSince }),
+      },
+      async (res) => {
+        if (res.status === 304) {
+          await discard(res);
+          const rawLastModified = res.headers.get('last-modified')?.trim() || undefined;
+          return {
+            kind: 'not_modified',
+            ...(rawLastModified !== undefined && { lastModified: rawLastModified }),
+          };
+        }
+        return { kind: 'head', head: await readHead(res, this.now()) };
+      },
+      ctx,
+      deadlineMs,
+    );
+    if (outcome.kind === 'not_modified') {
+      if (!staleOk || !ifModifiedSince) {
+        throw serviceUnavailable(
+          'OEIS answered 304 Not Modified to a request with no cached copy.',
+          { reason: 'upstream_unparseable' },
+        );
+      }
+      const refreshedAt = this.now();
+      const responseBFileModified = parseHttpDateIso(outcome.lastModified);
+      const takeResponseLm =
+        responseBFileModified !== undefined &&
+        (staleOk.read.bFileModified === undefined ||
+          Date.parse(responseBFileModified) >= Date.parse(staleOk.read.bFileModified));
+      const nextLastModified = takeResponseLm ? outcome.lastModified : staleOk.lastModified;
+      const bFileModified = takeResponseLm ? responseBFileModified : staleOk.read.bFileModified;
+      const head: BFileOkHead = {
+        ...staleOk,
+        fetchedAt: refreshedAt,
+        ...(nextLastModified !== undefined && { lastModified: nextLastModified }),
+        read: {
+          ...staleOk.read,
+          ...(bFileModified !== undefined && { bFileModified }),
+        },
+      };
+      this.cacheHead(aNumber, head);
+      if (head.paging) {
+        this.refreshBFilePageTtls(aNumber, head.paging.etag, refreshedAt + BFILE_TTL_MS);
+      }
+      return head;
+    }
+    this.cacheHead(aNumber, outcome.head);
+    return outcome.head;
   }
 
   /** Releases the pacer: clears its timer and rejects queued waiters. */
@@ -646,12 +1616,20 @@ export class OeisService {
   }
 
   private cacheHead(aNumber: string, head: BFileHead): void {
-    this.cache.set(
-      `bfile:${aNumber}`,
-      { kind: 'bfile', head },
-      heapCharge(head),
-      this.now() + BFILE_TTL_MS,
-    );
+    const expiresAt = (head.status === 'ok' ? head.fetchedAt : this.now()) + BFILE_TTL_MS;
+    this.cache.set(`bfile:${aNumber}`, { kind: 'bfile', head }, heapCharge(head), expiresAt);
+  }
+
+  private refreshBFilePageTtls(aNumber: string, etag: string, expiresAt: number): void {
+    for (const [, entry] of this.cache.entries()) {
+      if (
+        entry.value.kind === 'bfile_page' &&
+        entry.value.aNumber === aNumber &&
+        entry.value.etag === etag
+      ) {
+        entry.expiresAt = expiresAt;
+      }
+    }
   }
 
   /**
@@ -704,7 +1682,11 @@ export class OeisService {
         {
           endByte: paging.endByte,
           headLost: false,
-          ...(read.malformedLines && { malformedLines: read.malformedLines }),
+          ...(read.malformedLines && {
+            malformedLines: read.malformedLines,
+            ownMalformedLines: read.malformedLines,
+          }),
+          ownStartIndex: 0,
           startByte: 0,
           terms: read.terms,
         },
@@ -748,15 +1730,7 @@ export class OeisService {
           next = await this.readPage(aNumber, paging, index, ctx, deadlineMs);
         } catch (err) {
           ctx.signal.throwIfAborted();
-          if (
-            !(err instanceof McpError) ||
-            (err.code !== JsonRpcErrorCode.Timeout &&
-              err.code !== JsonRpcErrorCode.RateLimited &&
-              err.code !== JsonRpcErrorCode.ServiceUnavailable &&
-              !(err instanceof UnexpectedOeisStatus))
-          ) {
-            throw err;
-          }
+          if (!isOptionalPartFailure(err)) throw err;
           ctx.log.debug('OEIS optional b-file part unavailable', {
             aNumber,
             index,
@@ -851,6 +1825,7 @@ export class OeisService {
       ...(lastIndex !== undefined && { lastIndex }),
       ...(last && (cut || last.n !== lastIndex) && { nextIndex: last.n + 1 }),
       sizeInBytes: paging.size,
+      ...(first.bFileModified !== undefined && { bFileModified: first.bFileModified }),
       cut,
       ...(skippedLine && { skippedLine: true }),
       ...(page?.malformedLines && { malformedLines: page.malformedLines }),
@@ -880,11 +1855,12 @@ export class OeisService {
       [200, 206, 404],
       { ...UNENCODED, Range: `bytes=${start}-${end}`, 'If-Range': paging.etag },
       async (res) => {
-        if (res.status !== 206) return readHead(res);
+        if (res.status !== 206) return readHead(res, this.now());
         const etag = res.headers.get('etag');
+        const etagChanged = etag !== null && etag !== paging.etag;
         if (
-          res.headers.get('content-range')?.trim() !== `bytes ${start}-${end}/${paging.size}` ||
-          (etag !== null && etag !== paging.etag)
+          etagChanged ||
+          res.headers.get('content-range')?.trim() !== `bytes ${start}-${end}/${paging.size}`
         ) {
           // Not this page of the version page 0 came from: read page 0 again on the next call.
           await discard(res);
@@ -892,10 +1868,13 @@ export class OeisService {
           if (cached?.kind === 'bfile' && cached.head.paging === paging) {
             this.cache.delete(`bfile:${aNumber}`);
           }
-          throw serviceUnavailable(
-            'OEIS answered a b-file range request from another range or version of the file.',
-            { reason: 'upstream_unparseable', retryable: false },
-          );
+          const message =
+            'OEIS answered a b-file range request from another range or version of the file.';
+          const data = { reason: 'upstream_unparseable', retryable: false };
+          if (etagChanged) {
+            throw new MismatchedBFileEtag(JsonRpcErrorCode.ServiceUnavailable, message, data);
+          }
+          throw serviceUnavailable(message, data);
         }
         const length = end - start + 1;
         const { bytes, overflowed } = await readCapped(res, length);
@@ -918,7 +1897,7 @@ export class OeisService {
     const page = parsePage(outcome, start, end === paging.size - 1);
     this.cache.set(
       pageKey(aNumber, index, paging.etag),
-      { kind: 'bfile_page', page },
+      { kind: 'bfile_page', aNumber, etag: paging.etag, page },
       heapCharge(page),
       this.now() + BFILE_TTL_MS,
     );
