@@ -1,6 +1,6 @@
 # oeis-mcp-server - Directory Structure
 
-Generated on: 2026-12-28 15:57:19
+Generated on: 2026-12-28 17:22:50
 
 ```text
 oeis-mcp-server/
@@ -26,6 +26,7 @@ oeis-mcp-server/
 ├── changelog/
 │   ├── 0.1.x/
 │   ├── 0.2.x/
+│   ├── 0.3.x/
 │   └── template.md
 ├── docs/
 │   └── design.md

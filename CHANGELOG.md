@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.3.0](changelog/0.3.x/0.3.0.md) — 2026-12-28
+
+Add oeis_read_file for contributor-linked files, opt-in DuckDB DataCanvas SQL over staged b-files, 25,000-term slices, cache revalidation on edits, parser and query-rejection fixes, and mcp-ts-core 0.13.29.
+
 ## [0.2.1](changelog/0.2.x/0.2.1.md) — 2026-12-23
 
 Add contributor-labeled b-file ranges to summary rows and records, coerce blank-wrapped string inputs, fix incoming cross-reference 404 checks and #n search notices, enable opt-in usage reporting, and adopt mcp-ts-core 0.13.27.
