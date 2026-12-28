@@ -1,6 +1,6 @@
 # oeis-mcp-server - Directory Structure
 
-Generated on: 2026-12-23 20:55:28
+Generated on: 2026-12-28 15:57:19
 
 ```text
 oeis-mcp-server/
@@ -129,11 +129,11 @@ oeis-mcp-server/
 │   ├── clean-mcpb.ts
 │   ├── clean.ts
 │   ├── devcheck.ts
+│   ├── install-duckdb.ts
 │   ├── install-otel.ts
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -149,24 +149,30 @@ oeis-mcp-server/
 │   │   │       └── oeis-sequence.resource.ts
 │   │   ├── shared/
 │   │   │   ├── data-line-limit.ts
+│   │   │   ├── lifecycle-notice.ts
 │   │   │   ├── markdown.ts
 │   │   │   └── oeis-schemas.ts
 │   │   └── tools/
 │   │       └── definitions/
 │   │           ├── index.ts
+│   │           ├── oeis-dataframe-describe.tool.ts
+│   │           ├── oeis-dataframe-query.tool.ts
 │   │           ├── oeis-get-cross-refs.tool.ts
 │   │           ├── oeis-get-sequence.tool.ts
 │   │           ├── oeis-get-terms.tool.ts
 │   │           ├── oeis-identify-sequence.tool.ts
 │   │           ├── oeis-list-reference.tool.ts
+│   │           ├── oeis-read-file.tool.ts
 │   │           └── oeis-search-sequences.tool.ts
 │   ├── services/
-│   │   └── oeis/
-│   │       ├── internal-format.ts
-│   │       ├── lru-cache.ts
-│   │       ├── normalize-record.ts
-│   │       ├── oeis-service.ts
-│   │       └── types.ts
+│   │   ├── oeis/
+│   │   │   ├── file-url.ts
+│   │   │   ├── internal-format.ts
+│   │   │   ├── lru-cache.ts
+│   │   │   ├── normalize-record.ts
+│   │   │   ├── oeis-service.ts
+│   │   │   └── types.ts
+│   │   └── canvas-accessor.ts
 │   └── index.ts
 ├── tests/
 │   ├── fixtures/
@@ -179,20 +185,25 @@ oeis-mcp-server/
 │   ├── resources/
 │   │   └── oeis-sequence.resource.test.ts
 │   ├── services/
-│   │   └── oeis/
-│   │       ├── internal-format.test.ts
-│   │       ├── lru-cache.test.ts
-│   │       ├── normalize-record.test.ts
-│   │       └── oeis-service.test.ts
+│   │   ├── oeis/
+│   │   │   ├── file-url.test.ts
+│   │   │   ├── internal-format.test.ts
+│   │   │   ├── lru-cache.test.ts
+│   │   │   ├── normalize-record.test.ts
+│   │   │   └── oeis-service.test.ts
+│   │   └── canvas-accessor.test.ts
 │   ├── shared/
 │   │   ├── markdown.test.ts
 │   │   └── oeis-schemas.test.ts
 │   └── tools/
+│       ├── oeis-dataframe-describe.tool.test.ts
+│       ├── oeis-dataframe-query.tool.test.ts
 │       ├── oeis-get-cross-refs.tool.test.ts
 │       ├── oeis-get-sequence.tool.test.ts
 │       ├── oeis-get-terms.tool.test.ts
 │       ├── oeis-identify-sequence.tool.test.ts
 │       ├── oeis-list-reference.tool.test.ts
+│       ├── oeis-read-file.tool.test.ts
 │       └── oeis-search-sequences.tool.test.ts
 ├── .dockerignore
 ├── .env.example

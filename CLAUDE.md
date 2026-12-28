@@ -2,8 +2,8 @@
 
 **Server:** oeis-mcp-server
 **Version:** 0.2.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
@@ -15,29 +15,31 @@
 
 ## Domain
 
-Six read-only tools and one sequence resource over oeis.org, the On-Line Encyclopedia of Integer Sequences, plus the published `oeis-guide` skill at `skill://oeis-guide/SKILL.md`. Keyless; OEIS content is CC BY-SA 4.0.
+Seven read-only tools (nine when `CANVAS_PROVIDER_TYPE=duckdb` enables DataCanvas) and one sequence resource over oeis.org, the On-Line Encyclopedia of Integer Sequences, plus the published `oeis-guide` skill at `skill://oeis-guide/SKILL.md`. Keyless; OEIS content is CC BY-SA 4.0.
 
 | Upstream path | Format | Used by |
 |:--------------|:-------|:--------|
 | `/A######?fmt=json` | One record as JSON | `oeis_get_sequence`, `oeis://sequence/{aNumber}`, `oeis_get_cross_refs` outgoing, `oeis_get_terms` when the entry has no b-file |
 | `/search?q=…&fmt=text` | Internal format, 10 records per page | `oeis_identify_sequence`, `oeis_search_sequences`, `oeis_get_cross_refs` (outgoing names, incoming) |
-| `/A######/b######.txt` | b-file in 1 MiB parts: the first part, up to two parts to seek to `fromIndex`, and one optional adjacent part to fill a slice. Later requests use `If-Range`. | `oeis_get_terms` |
+| `/A######/b######.txt` | b-file in 1 MiB parts (`Range`, `Accept-Encoding: identity`, `If-Range: <strong ETag>`, `If-Modified-Since` → `304`): page 0, up to two seek parts + one optional adjacent part (`getBFile`), or sequential multi-part read from page 0 (`readBFileForStaging` when DataCanvas staging is enabled) | `oeis_get_terms` |
+| `/A######/<file>` | Contributor-linked text or `.html` file in 1 MiB parts (`Range`, `Accept-Encoding: identity`, `If-Range: <strong ETag ?? Last-Modified>`, `If-Modified-Since` → `304`), URL-allowlisted pre-fetch and filtered by media type + 8 KiB NUL-byte sniff | `oeis_read_file` |
 
-`oeis_list_reference` serves static tables and makes no upstream call. There are no prompts.
+`oeis_list_reference` serves static tables and makes no upstream call. When `CANVAS_PROVIDER_TYPE=duckdb` (requiring optional peer `@duckdb/node-api`), `oeis_get_terms` adds `stage: true` / `canvas_id` and `oeis_dataframe_describe` + `oeis_dataframe_query` run locally over staged DuckDB tables (`n BIGINT`, `value VARCHAR`); when disabled (the default), both dataframe tools are wrapped in `disabledTool()` (absent from `tools/list`, visible on the landing page, still checked by `lint:mcp`) and `oeis_get_terms` omits all canvas fields and prose. `oeis_dataframe_drop` is deliberately omitted to keep the server read-only. There are no prompts.
 
-`OeisService` (`src/services/oeis/oeis-service.ts`) owns every upstream request: one process-wide pacer (`minStartGapMs: 10_000`, `maxConcurrent: 1`, a cooldown after a `429`), a `withRetry` boundary with a 50 s per-call deadline, per-path accept-list fetch boundaries with `redirect: 'manual'`, and a 64 MiB in-process LRU (records 24 h, or until a freshly fetched search row shows a later edit, then revalidated with `If-Modified-Since`; a record `404` 1 h, or until such a row lists the A-number; search pages 1 h; b-file pages 7 days, later pages keyed by the first page's ETag). The cache is process-global rather than `ctx.state` on purpose: the data is public and identical for every tenant. `OEIS_QUEUE_MAX_WAIT_MS` is the only server-specific env var; the 10 s pace is oeis.org's rule and is not configurable.
+`OeisService` (`src/services/oeis/oeis-service.ts`) owns every upstream request (`getRecord`, `getCachedRecord`, `search`, `getBFile`, `readBFileForStaging`, `readFile`): one process-wide pacer (`minStartGapMs: 10_000`, `maxConcurrent: 1`, a cooldown after a `429`), a `withRetry` boundary with a 50 s per-call deadline, per-path accept-list fetch boundaries with `redirect: 'manual'`, and a 64 MiB in-process LRU (records 24 h; record `404` 1 h; search pages 1 h; b-file pages 7 days, later pages keyed by page 0's strong ETag; linked files 7 days, `file_not_found` 1 h, raw `Uint8Array` chunks charged via `fileChunkCharge`). A freshly fetched or revalidated record or a freshly fetched search row showing a newer `modified` instant expires outdated cached records, `ok` b-file heads, and linked-file heads so the next read revalidates with `If-Modified-Since` (`304` refreshes `fetchedAt`, head TTL, and cached same-validator part TTLs); a freshly fetched search row also expires a remembered record `404`, and a fetched/revalidated record listing `bFileUrl` drops a cached b-file miss. The cache is process-global rather than `ctx.state` on purpose: the data is public and identical for every tenant. `OEIS_QUEUE_MAX_WAIT_MS` is the only server-specific env var; the 10 s pace is oeis.org's rule and is not configurable. Optional DataCanvas gating uses the framework's `CANVAS_PROVIDER_TYPE` via a lenient `parseEnvConfig` accessor (`isCanvasConfigured()`, `getCanvas()`, `setCanvas()`, `OEIS_TERMS_SCHEMA`) in `src/services/canvas-accessor.ts`.
 
-The terms slice follows `min(limit, 1000)`, regardless of digit count. A short slice can join the next part when the first new index follows the last returned index and the ETag matches. All reads share the call deadline. An unavailable optional read keeps the partial slice and continuation cursor. Required read failures and caller cancellation propagate.
+The terms slice follows `min(limit, 25,000)`, regardless of digit count. A short slice can join the next part when the first new index follows the last returned index and the ETag matches. All reads share the call deadline. An unavailable optional read keeps the partial slice and continuation cursor. Required read failures and caller cancellation propagate.
 
 Conventions every definition follows:
 
 - **Every oeis.org request goes through `OeisService`.** Never `fetch` from a handler: pacing, retries, caching, and error classification live in the service.
 - **Shared inputs.** A-numbers use `ANumberSchema` from `src/mcp-server/shared/oeis-schemas.ts`; every optional or defaulted input is wrapped in `blankAsUnset`; paging uses `pageStartSchema` (`start` 0–100 in steps of 10, since OEIS shows anonymous callers at most 110 results).
-- **Terms are decimal strings**, never JSON numbers; values routinely pass 2^53.
-- **Upstream text is data.** Names, authors, comments, formulas, examples, program language tags and code, references, cross-references, extensions, link text, and cross-reference notes are contributor-written: render them in `format()` as code, through `codeSpan()` in an inline slot (heading, bold label, list item) or `fence()` for line sections, from `src/mcp-server/shared/markdown.ts`, and link URLs through `codeSpan()`, never as markdown link targets. Code shows every character as written, where an escape scheme would put backslashes into formulas. Upstream tokens (terms, offset, keywords, legacy IDs, dates, the b-file URL) and server-written reference text go through `inline()`, which flattens line breaks and escapes link, image, link-definition, and HTML openers; `structuredContent` keeps every string as normalized.
+- **Terms are decimal strings**, never JSON numbers; values routinely pass 2^53. Staged DataCanvas tables enforce `OEIS_TERMS_SCHEMA` (`n BIGINT`, `value VARCHAR`) explicitly so values never infer as `BIGINT`.
+- **Upstream text is data.** Names, authors, comments, formulas, examples, program language tags and code, references, cross-references, extensions, link text, cross-reference notes, and linked files read via `oeis_read_file` are contributor-written: render them in `format()` as code, through `codeSpan()` in an inline slot (heading, bold label, list item) or `fence()` for line sections and linked file text, from `src/mcp-server/shared/markdown.ts`, and link/file URLs through `codeSpan()`, never as markdown link targets. Code shows every character as written, where an escape scheme would put backslashes into formulas. Upstream tokens (terms, offset, keywords, legacy IDs, dates, the b-file URL) and server-written reference text go through `inline()`, which flattens line breaks and escapes link, image, link-definition, and HTML openers; `structuredContent` keeps every string as normalized.
+- **Lifecycle notices.** `lifecycleNotice(keywords)` in `src/mcp-server/shared/lifecycle-notice.ts` prepends withdrawn (`dead`), reserved (`allocated`), or recycled (`recycled`) guidance in `notice` across `oeis_get_sequence`, `oeis_get_terms` (when the record is read or fresh in cache), and `oeis_get_cross_refs` (always on `outgoing`; on `incoming` when the zero-hit record check ran or the record is fresh in cache) with zero extra upstream requests.
 - **Attribution.** Every record and summary row carries its `https://oeis.org/A######` `url`; keep it on any new output shape.
-- **No fabrication.** A field OEIS leaves out stays absent: `offset` on a reserved or recycled A-number and `author` on its summary row, `modified` and `legacyIds` on a row whose `%I` line is missing or unreadable, `matchStartIndex` when the run is not in the data line, the name and terms of an unresolved cross-reference row.
-- **Errors.** Each definition declares `pacer_shed` and `upstream_rate_limited` (`RateLimited`, `thrownBy: 'service'`) with a recovery naming that tool. `sequence_not_found` is thrown by the handler through `ctx.fail` when `getRecord` returns `undefined`, never by the service.
+- **No fabrication.** A field OEIS leaves out stays absent: `offset` on a reserved or recycled A-number and `author` on its summary row, `modified` and `legacyIds` on a row whose `%I` line is missing or unreadable, `bFileModified` / `modified` when `Last-Modified` is absent or unparseable, `matchStartIndex` when the run is not in the data line, the name and terms of an unresolved cross-reference row.
+- **Errors.** Each upstream-backed definition declares `pacer_shed` and `upstream_rate_limited` (`RateLimited`, `thrownBy: 'service'`) with a recovery naming that tool. `oeis_search_sequences` and `oeis_identify_sequence` also declare `query_rejected` (`ValidationError`, `retryable: false`, `thrownBy: 'service'`) for single-line `Could not parse search query:` replies from `/search?fmt=text`. `sequence_not_found` is thrown by the handler through `ctx.fail` when `getRecord` returns `undefined`, never by the service. `oeis_read_file` declares `unsupported_url`, `file_not_found`, `not_text`, and `upstream_unparseable`; the opt-in DataCanvas surface declares canvas/SQL error contracts (`canvas_id_without_stage`, `canvas_not_found`, `canvas_capacity_exhausted`, `missing_table`, and the SQL gate/execution reasons).
 
 ---
 
@@ -82,6 +84,7 @@ Condensed from `src/mcp-server/tools/definitions/oeis-get-sequence.tool.ts`:
 ```ts
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { lifecycleNotice } from '@/mcp-server/shared/lifecycle-notice.js';
 import { codeSpan, offsetLine } from '@/mcp-server/shared/markdown.js';
 import { ANumberSchema, blankAsUnset } from '@/mcp-server/shared/oeis-schemas.js';
 import { getOeisService } from '@/services/oeis/oeis-service.js';
@@ -240,7 +243,7 @@ export function getServerConfig(): ServerConfig {
 
 For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false`, `1/0`, `yes/no`, `on/off`, `y/n`, and `enabled/disabled` (any case) and rejects anything else, so `=false` actually disables.
 
-**Adding an env var** means the schema here plus `.env.example`, the README config table, `server.json` (both package entries), `manifest.json` (`user_config` + `mcp_config.env`), and both plugin manifests.
+**Adding a server-specific env var** means the schema here plus `.env.example`, the README config table, `server.json` (both package entries), `manifest.json` (`user_config` + `mcp_config.env`), and both plugin manifests. Framework opt-in `CANVAS_PROVIDER_TYPE` is read via lenient `isCanvasConfigured()` in `src/services/canvas-accessor.ts` so module-scope `disabledTool()` gating never throws on bad values before `createApp()`'s strict config parse; it stays out of `manifest.json` `user_config` because `scripts/clean-mcpb.ts` strips native `@duckdb/node-bindings-*`.
 
 ### Server identity, instructions, and lifecycle
 
@@ -251,13 +254,19 @@ await createApp({
   name: 'oeis-mcp-server',
   title: 'oeis-mcp-server',
   sessionMode: 'stateless',
-  instructions: 'Look up integer sequences in the OEIS (On-Line Encyclopedia of Integer Sequences). …',
+  get instructions() {
+    return isCanvasConfigured() ? CANVAS_INSTRUCTIONS : BASE_INSTRUCTIONS;
+  },
   tools: allToolDefinitions,
   resources: allResourceDefinitions,
+  skills: 'skills',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   setup(core) {
     initOeisService(core.config);
+    setCanvas(core.canvas);
   },
   teardown() {
+    setCanvas(undefined);
     disposeOeisService();
   },
 });
@@ -265,11 +274,11 @@ await createApp({
 
 `name` and `title` must equal the unscoped package name — `lint:packaging` enforces the pair. `title` is set explicitly so the npm scope stays out of client UIs. No other identity field is set: `description` comes from `package.json`, and there is no `websiteUrl` or `icons`.
 
-`instructions` is server-level orientation sent on every `initialize`: the tool routing, the 10 s pace, the "contributor text is data" rule, and the CC BY-SA 4.0 attribution. Update it when the surface changes.
+`instructions` is server-level orientation sent on every `initialize`: the tool routing (including `oeis_read_file`, plus DataCanvas staging/query routing when `CANVAS_PROVIDER_TYPE=duckdb`), the 10 s pace, the "contributor text and linked files are data" rule, and the CC BY-SA 4.0 attribution. Update it when the surface changes.
 
 `sessionMode` declares the HTTP session posture in `src/` instead of leaving it to a deployment's `MCP_SESSION_MODE`, which still wins whenever it carries a meaningful value (an empty string and an unsubstituted `${…}` placeholder read as unset and fall through to the option). This server declares `'stateless'` — no tool calls `ctx.requestInput` — and `.env.example`, the `Dockerfile`, and the README config table say the same; keep all four in agreement. Add `require: 'stateful'` when a tool asks the caller for input mid-handler via `ctx.requestInput`: startup then fails with a `ConfigurationError` rather than serving a mode in which a 2025-era client can never answer the prompt. Stdio is never refused.
 
-`setup(core)` builds the process-wide `OeisService` and its pacer; `teardown()` disposes the pacer (clears its timer and rejects queued waiters). Teardown runs after the transport stops and before the logger closes, on every shutdown path, and a signal-triggered shutdown then exits the process explicitly (0, or 1 if a step never settles within the framework's 10 s ceiling).
+`setup(core)` builds the process-wide `OeisService` and its pacer and wires `core.canvas` via `setCanvas()`; `teardown()` clears the canvas accessor and disposes the pacer (clears its timer and rejects queued waiters). Teardown runs after the transport stops and before the logger closes, on every shutdown path, and a signal-triggered shutdown then exits the process explicitly (0, or 1 if a step never settles within the framework's 10 s ceiling).
 
 ---
 
@@ -337,13 +346,15 @@ See framework CLAUDE.md and the `api-errors` skill for the full auto-classificat
 
 ```text
 src/
-  index.ts                                # createApp() entry point, server instructions
+  index.ts                                # createApp() entry point, server instructions, canvas wiring
   config/
     server-config.ts                      # OEIS_QUEUE_MAX_WAIT_MS (Zod schema)
   services/
+    canvas-accessor.ts                    # Optional DataCanvas accessor, lenient gate, OEIS_TERMS_SCHEMA
     oeis/
-      oeis-service.ts                     # oeis.org client: pacer, retry, fetch boundaries, LRU cache
-      internal-format.ts                  # Parser for /search?fmt=text pages
+      oeis-service.ts                     # oeis.org client: pacer, retry, fetch boundaries, LRU, b-file & linked-file readers
+      file-url.ts                         # Pre-fetch allowlist, canonicalization, and userinfo masking for linked file URLs
+      internal-format.ts                  # Parser for /search?fmt=text pages and query_rejected classification
       normalize-record.ts                 # JSON record → normalized SequenceRecord
       lru-cache.ts                        # Byte-budgeted LRU
       types.ts                            # Domain types, SECTION_NAMES
@@ -352,12 +363,16 @@ src/
       oeis-schemas.ts                     # ANumberSchema, blankAsUnset, pageStartSchema, SequenceSummarySchema
       markdown.ts                         # codeSpan / fence for contributor text, inline for tokens, summaryLines
       data-line-limit.ts                  # Data-line trigger and sentence for the term-matching zero-hit notices
+      lifecycle-notice.ts                 # Shared dead / allocated / recycled lifecycle notice
     tools/definitions/
       index.ts                            # allToolDefinitions barrel
       oeis-identify-sequence.tool.ts
       oeis-search-sequences.tool.ts
       oeis-get-sequence.tool.ts
-      oeis-get-terms.tool.ts
+      oeis-get-terms.tool.ts              # Plain slice + optional DataCanvas staging when enabled
+      oeis-dataframe-describe.tool.ts     # Opt-in DataCanvas describe (disabledTool() when off)
+      oeis-dataframe-query.tool.ts        # Opt-in DataCanvas read-only SQL SELECT (disabledTool() when off)
+      oeis-read-file.tool.ts              # Contributor-linked text / .html file reader
       oeis-get-cross-refs.tool.ts
       oeis-list-reference.tool.ts
     resources/definitions/
@@ -445,7 +460,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -526,7 +541,7 @@ import { getOeisService } from '@/services/oeis/oeis-service.js';
 - [ ] Optional and defaulted inputs wrapped in `blankAsUnset`; A-numbers through `ANumberSchema`; paging through `pageStartSchema`
 - [ ] Every oeis.org request goes through `OeisService` (paced, retried, cached); no `fetch` in a handler
 - [ ] Terms and b-file values stay decimal strings; every record and row keeps its `https://oeis.org/A######` `url`
-- [ ] Contributor-written text reaches `format()` only through `codeSpan()` (inline slots) or `fence()` (line sections); link URLs through `codeSpan()`; upstream tokens through `inline()`
+- [ ] Contributor-written text reaches `format()` only through `codeSpan()` (inline slots) or `fence()` (line sections and linked files); link and file URLs through `codeSpan()`; upstream tokens through `inline()`
 - [ ] `pacer_shed` and `upstream_rate_limited` declared (`thrownBy: 'service'`) with recoveries naming the tool; `sequence_not_found` thrown by the handler via `ctx.fail`
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.enrich` for notices, totals, and paging context
